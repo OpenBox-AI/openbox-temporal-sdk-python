@@ -330,6 +330,7 @@ def create_openbox_worker(
 - `ALLOW` - Continue normally
 - `CONSTRAIN` - Log and continue
 - `REQUIRE_APPROVAL` - Mark a pending approval in state and raise retryable `ApprovalPending`; poll on retry
+  - On `ActivityCompleted` the body has already run: its result is held in the activity's heartbeat details (kept by the Temporal server across attempts), and each retry re-sends that ActivityCompleted event and enforces the replayed verdict. Approval releases the held result unchanged; the body never runs again.
 - `BLOCK` - Raise non-retryable `ApplicationError` (type `"GovernanceBlock"`)
 - `HALT` - Terminate the workflow (via `_terminate_workflow_for_halt`)
 

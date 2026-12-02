@@ -1,0 +1,365 @@
+"""End-to-end HITL tests: one approved tool call executes the tool body once.
+
+These drive the REAL plugin, workflow interceptor and activity interceptor on an
+ephemeral Temporal server against a fake OpenBox Core that models the parts of
+Core's behaviour the approval flow depends on:
+
+- an activity event is stored per (workflow_id, run_id, activity_id, event_type);
+  re-sending a stored event replays its CURRENT verdict (Core's idempotency
+  check), so a decided approval replays as allow (approve) or halt (reject);
+- a REQUIRE_APPROVAL verdict opens one approval request for that event;
+- the approval poll looks an event up by (workflow_id, run_id, activity_id)
+  only, and answers with the EARLIEST event of the activity. Core's lookup has
+  no event_type filter and no ordering, which in practice returns the first
+  row; once an activity has both an ActivityStarted and an ActivityCompleted
+  event, the poll can therefore only report on the start.
+
+A policy that matches both ActivityStarted and ActivityCompleted (the default
+"event type unrestricted" rule form) makes Core ask twice for one tool call:
+before the tool runs and again for its output. Core decides that; what the SDK
+owns is that the second (output-time) approval never re-runs a tool that has
+already run, and that the released result is the one that was approved.
+"""
+
+import json
+import threading
+import uuid
+from datetime import timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
+
+import pytest
+from temporalio import activity, workflow
+from temporalio.client import WorkflowFailureError
+from temporalio.common import RetryPolicy
+from temporalio.testing import WorkflowEnvironment
+from temporalio.worker import Worker
+
+GOVERNED_ACTIVITY = "CreateInvoice"
+STARTED = "ActivityStarted"
+COMPLETED = "ActivityCompleted"
+
+
+class FakeCore:
+    """In-memory OpenBox Core: evaluate + approval poll + human decisions."""
+
+    def __init__(self, approval_on=(), decisions=None, late_reads=None):
+        # Event types of the governed activity that the policy sends to approval.
+        self.approval_on = set(approval_on)
+        # event_type -> "approve" | "reject" | None (never decided).
+        self.decisions = dict(decisions or {})
+        # event_type -> status reads (poll or replay) its approval stays
+        # pending for before the decision lands: a human who decides late.
+        self.late_reads = dict(late_reads or {})
+        self.lock = threading.Lock()
+        self.events = {}  # (wf, run, act, event_type) -> event dict
+        self.order = []  # insertion order of the event keys
+        self.approval_requests = []  # event_type of each approval opened
+        self.evaluate_calls = []  # (event_type, attempt) of activity events
+        self.polls = 0
+
+    # -- model ------------------------------------------------------------
+    def _read(self, event):
+        """One status read of an event; applies a late decision when due."""
+        if event["verdict"] == "require_approval":
+            event["reads"] += 1
+            decision = self.decisions.get(event["event_type"])
+            due = event["reads"] > self.late_reads.get(event["event_type"], 0)
+            if decision and due:
+                event["verdict"] = "allow" if decision == "approve" else "halt"
+                event["reason"] = f"approval {decision}"
+        return {
+            "verdict": event["verdict"],
+            "reason": event["reason"],
+            "governance_event_id": event["id"],
+        }
+
+    def evaluate(self, body):
+        activity_id = body.get("activity_id")
+        event_type = body.get("event_type")
+        if not activity_id or body.get("hook_trigger"):
+            return {"verdict": "allow"}
+        key = (body["workflow_id"], body["run_id"], activity_id, event_type)
+        with self.lock:
+            self.evaluate_calls.append((event_type, body.get("attempt")))
+            if key in self.events:
+                return self._read(self.events[key])
+            governed = body.get("activity_type") == GOVERNED_ACTIVITY
+            needs_approval = governed and event_type in self.approval_on
+            event = {
+                "id": str(uuid.uuid4()),
+                "event_type": event_type,
+                "verdict": "require_approval" if needs_approval else "allow",
+                "reason": (
+                    "Invoice creation requires approval" if needs_approval else None
+                ),
+                "reads": 0,
+            }
+            self.events[key] = event
+            self.order.append(key)
+            if needs_approval:
+                self.approval_requests.append(event_type)
+            return {
+                "verdict": event["verdict"],
+                "reason": event["reason"],
+                "governance_event_id": event["id"],
+            }
+
+    def poll(self, body):
+        with self.lock:
+            self.polls += 1
+            for key in self.order:
+                if key[:3] == (
+                    body["workflow_id"],
+                    body["run_id"],
+                    body["activity_id"],
+                ):
+                    status = self._read(self.events[key])
+                    return {
+                        "id": status["governance_event_id"],
+                        "action": status["verdict"],
+                        "reason": status["reason"],
+                    }
+        return None
+
+    def decide(self, event_type, decision):
+        """A human decides a pending approval now."""
+        with self.lock:
+            self.decisions[event_type] = decision
+            self.late_reads.pop(event_type, None)
+
+    def completion_hold_seen(self):
+        with self.lock:
+            return COMPLETED in self.approval_requests
+
+    # -- HTTP -------------------------------------------------------------
+    def serve(self):
+        core = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802 (BaseHTTPRequestHandler dispatch name)
+                self._respond(200, {"valid": True})
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length", 0))
+                body = json.loads(self.rfile.read(length)) if length else {}
+                if self.path.endswith("/governance/approval"):
+                    status = core.poll(body)
+                    if status is None:
+                        self._respond(404, {"error": "not found"})
+                    else:
+                        self._respond(200, status)
+                else:
+                    self._respond(200, core.evaluate(body))
+
+            def _respond(self, code, payload):
+                data = json.dumps(payload).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server
+
+
+class ToolBody:
+    """Counts real executions of the tool body across all attempts."""
+
+    lock = threading.Lock()
+    executions = 0
+
+    @classmethod
+    def reset(cls):
+        with cls.lock:
+            cls.executions = 0
+
+    @classmethod
+    def run(cls) -> int:
+        with cls.lock:
+            cls.executions += 1
+            return cls.executions
+
+
+@activity.defn(name=GOVERNED_ACTIVITY)
+async def create_invoice(amount: int) -> dict:
+    run_number = ToolBody.run()
+    return {"invoice_id": f"inv-{run_number}", "amount": amount}
+
+
+@workflow.defn
+class InvoiceWorkflow:
+    @workflow.run
+    async def run(self, amount: int) -> dict:
+        return await workflow.execute_activity(
+            create_invoice,
+            amount,
+            start_to_close_timeout=timedelta(seconds=10),
+            retry_policy=RetryPolicy(
+                initial_interval=timedelta(milliseconds=100),
+                backoff_coefficient=1.0,
+                maximum_attempts=40,
+            ),
+        )
+
+
+def _plugin(core_url: str):
+    from openbox.plugin import OpenBoxPlugin
+
+    credential = "obx_test_" + "approvalsingleexecution"
+    with patch("openbox.plugin.validate_api_key"):
+        return OpenBoxPlugin(openbox_url=core_url, openbox_api_key=credential)
+
+
+def _worker(env, core_url, task_queue):
+    return Worker(
+        env.client,
+        task_queue=task_queue,
+        workflows=[InvoiceWorkflow],
+        activities=[create_invoice],
+        plugins=[_plugin(core_url)],
+    )
+
+
+@pytest.fixture
+async def env():
+    async with await WorkflowEnvironment.start_local() as env:
+        yield env
+
+
+@pytest.fixture(autouse=True)
+def reset_tool_body():
+    ToolBody.reset()
+    yield
+    ToolBody.reset()
+
+
+async def _run(env, core, *, expect_failure=False):
+    server = core.serve()
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    task_queue = f"tq-{uuid.uuid4()}"
+    try:
+        async with _worker(env, url, task_queue):
+            run = env.client.execute_workflow(
+                InvoiceWorkflow.run,
+                120,
+                id=f"wf-{uuid.uuid4()}",
+                task_queue=task_queue,
+                execution_timeout=timedelta(seconds=60),
+            )
+            if expect_failure:
+                with pytest.raises(WorkflowFailureError):
+                    await run
+                return None
+            return await run
+    finally:
+        server.shutdown()
+
+
+class TestOneApprovedToolCallRunsTheToolOnce:
+    async def test_start_gated_approval_asks_once_and_runs_once(self, env):
+        core = FakeCore(approval_on={STARTED}, decisions={STARTED: "approve"})
+
+        result = await _run(env, core)
+
+        assert core.approval_requests == [STARTED]
+        assert ToolBody.executions == 1
+        assert result == {"invoice_id": "inv-1", "amount": 120}
+
+    async def test_output_time_approval_does_not_rerun_the_tool(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "approve"},
+        )
+
+        result = await _run(env, core)
+
+        # Core asks for the start and for the output; each is asked once.
+        assert core.approval_requests == [STARTED, COMPLETED]
+        assert ToolBody.executions == 1
+        # The released result is the one produced (and approved) by that run.
+        assert result == {"invoice_id": "inv-1", "amount": 120}
+
+    async def test_undecided_output_approval_keeps_waiting_without_rerunning(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "approve"},
+            late_reads={COMPLETED: 6},
+        )
+
+        result = await _run(env, core)
+
+        assert ToolBody.executions == 1
+        assert result == {"invoice_id": "inv-1", "amount": 120}
+        # The activity was retried while waiting, but never re-announced a
+        # start after the tool body had run.
+        started_after_run = [
+            attempt
+            for event_type, attempt in core.evaluate_calls
+            if event_type == STARTED and attempt > 2
+        ]
+        assert started_after_run == []
+
+    async def test_rejected_start_never_runs_the_tool(self, env):
+        core = FakeCore(approval_on={STARTED}, decisions={STARTED: "reject"})
+
+        await _run(env, core, expect_failure=True)
+
+        assert ToolBody.executions == 0
+
+    async def test_rejected_output_is_withheld_and_the_tool_not_rerun(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "reject"},
+        )
+
+        await _run(env, core, expect_failure=True)
+
+        assert ToolBody.executions == 1
+
+
+class TestHeldResultSurvivesAWorkerChange:
+    async def test_output_approval_resumes_on_a_fresh_worker(self, env):
+        """The held result lives with the activity on the Temporal server, so a
+        retry picked up by another worker (fresh plugin, fresh in-memory state)
+        releases it without running the tool again."""
+        import asyncio
+
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: None},
+        )
+        server = core.serve()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        task_queue = f"tq-{uuid.uuid4()}"
+        try:
+            async with _worker(env, url, task_queue):
+                handle = await env.client.start_workflow(
+                    InvoiceWorkflow.run,
+                    120,
+                    id=f"wf-{uuid.uuid4()}",
+                    task_queue=task_queue,
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for _ in range(200):
+                    if core.completion_hold_seen():
+                        break
+                    await asyncio.sleep(0.05)
+                assert core.completion_hold_seen()
+                # Let at least one retry poll the still-pending output approval
+                # on this worker before it goes away.
+                await asyncio.sleep(0.5)
+
+            core.decide(COMPLETED, "approve")
+            async with _worker(env, url, task_queue):
+                result = await handle.result()
+        finally:
+            server.shutdown()
+
+        assert ToolBody.executions == 1
+        assert result == {"invoice_id": "inv-1", "amount": 120}

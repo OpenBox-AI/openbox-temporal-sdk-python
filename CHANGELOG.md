@@ -4,6 +4,10 @@ All notable changes to OpenBox SDK for Temporal Workflows.
 
 ## [Unreleased]
 
+### Fixed
+
+- An approval required on `ActivityCompleted` no longer re-runs the activity. The finished activity's result is held across Temporal retry attempts (in its heartbeat details, so any worker can resume) and released unchanged once approved; a rejected or expired approval withholds it. Previously the retry ran the activity body again for every attempt while the approval was pending, so a side-effecting tool such as `CreateInvoice` executed more than once for one approved call.
+
 ## [2.0.0] - 2026-09-21
 
 ### Added
