@@ -1093,6 +1093,60 @@ class TestActivityInterceptor:
         assert details["event_type"] == "ActivityStarted"
 
     @pytest.mark.asyncio
+    async def test_held_output_is_not_released_when_core_is_unreachable(
+        self, state, mock_activity_info
+    ):
+        """A result waiting on an output-time approval stays held when Core
+        cannot answer (fail_open returns no verdict): the attempt waits again,
+        the body does not run and no result is returned."""
+        from openbox.activity_interceptor import _HELD_COMPLETION_KEY
+
+        held = {
+            "result": {"metadata": {}, "data": ""},
+            "event": {"status": "completed", "activity_output": {"id": "inv-1"}},
+        }
+        mock_activity_info.heartbeat_details = [{_HELD_COMPLETION_KEY: held}]
+        config = GovernanceConfig(hitl_enabled=True)
+        client = make_verdict_client()
+        client.evaluate_event = AsyncMock(return_value=None)
+        interceptor = make_interceptor(state, config, client=client)
+
+        ctx, _ = patched_activity(mock_activity_info)
+        try:
+            from temporalio.exceptions import ApplicationError
+
+            with pytest.raises(ApplicationError) as exc_info:
+                await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        assert exc_info.value.type == "ApprovalPending"
+        assert exc_info.value.non_retryable is False
+        interceptor.next.execute_activity.assert_not_called()
+        resent = client.evaluate_event.call_args.args[0]
+        assert resent["event_type"] == "ActivityCompleted"
+        assert resent["activity_output"] == {"id": "inv-1"}
+
+    @pytest.mark.asyncio
+    async def test_unrelated_heartbeat_details_do_not_skip_the_activity(
+        self, state, mock_activity_info
+    ):
+        """An activity's own heartbeat checkpoint is not mistaken for a held
+        result: the attempt runs normally."""
+        mock_activity_info.heartbeat_details = [{"progress": 3}, "checkpoint"]
+        client = make_verdict_client()
+        interceptor = make_interceptor(state, client=client)
+
+        ctx, _ = patched_activity(mock_activity_info)
+        try:
+            result = await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        assert result == "result"
+        interceptor.next.execute_activity.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_send_activity_event_correct_payload(self, state, mock_activity_info):
         """_send_activity_event builds the correct payload and posts it via the
         real GovernanceClient (signed transport -> content= bytes)."""

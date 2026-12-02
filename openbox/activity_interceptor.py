@@ -11,6 +11,7 @@ IMPORTANT: Activities CAN use datetime/time and make HTTP calls directly.
 This is different from workflow interceptors which must maintain determinism.
 """
 
+import base64
 import dataclasses
 import json
 import time
@@ -18,6 +19,12 @@ from dataclasses import asdict, fields, is_dataclass
 from typing import Any, List, NoReturn, Optional
 
 from .types import rfc3339_now as _rfc3339_now
+
+# Heartbeat-details key of an activity result that is waiting on an output-time
+# (ActivityCompleted) approval. Temporal keeps an activity's last heartbeat
+# details across its retry attempts on the server, so the attempt that resumes
+# the wait finds the result there whichever worker runs it.
+_HELD_COMPLETION_KEY = "openbox_held_completion"
 
 
 def _deep_update_dataclass(obj: Any, data: dict, _logger=None) -> None:
@@ -64,6 +71,8 @@ def _update_list_items(current_list: list, new_list: list, _logger=None) -> None
 
 from opentelemetry import trace
 from temporalio import activity
+from temporalio.api.common.v1 import Payload
+from temporalio.common import RawValue
 from temporalio.worker import (
     ActivityInboundInterceptor,
     ExecuteActivityInput,
@@ -155,6 +164,54 @@ def _serialize_fallback(value: Any) -> Any:
         return str(value)
 
 
+def _hold_completion(result: Any, completed_event: dict) -> dict:
+    """Record of a finished activity whose output awaits approval: the result
+    exactly as the worker's payload converter encodes it, plus the
+    ActivityCompleted fields to re-send when the wait resumes.
+
+    ponytail: the record rides in the activity's heartbeat details, so the
+    result payload (base64) and the serialized input/output must together fit
+    Temporal's per-payload size limit (2 MB by default), and local activities
+    keep no heartbeat details at all. In either case the record is lost and
+    the retry runs the activity body again, as it did before holding existed.
+    """
+    payload = activity.payload_converter().to_payloads([result])[0]
+    return {
+        "result": {
+            "metadata": {
+                key: base64.b64encode(value).decode("ascii")
+                for key, value in payload.metadata.items()
+            },
+            "data": base64.b64encode(payload.data).decode("ascii"),
+        },
+        "event": json.loads(json.dumps(completed_event, default=str)),
+    }
+
+
+def _held_result(held: dict) -> RawValue:
+    """The held result, passed through to the workflow unchanged."""
+    stored = held["result"]
+    return RawValue(
+        Payload(
+            metadata={
+                key: base64.b64decode(value)
+                for key, value in stored["metadata"].items()
+            },
+            data=base64.b64decode(stored["data"]),
+        )
+    )
+
+
+def _find_held_completion(info) -> Optional[dict]:
+    """The held completion left by an earlier attempt of this activity, if any."""
+    for detail in getattr(info, "heartbeat_details", None) or ():
+        if isinstance(detail, dict) and isinstance(
+            detail.get(_HELD_COMPLETION_KEY), dict
+        ):
+            return detail[_HELD_COMPLETION_KEY]
+    return None
+
+
 class ActivityGovernanceInterceptor(Interceptor):
     """Factory for activity interceptor. Events sent directly (activities can do HTTP)."""
 
@@ -228,6 +285,13 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
 
         await self._check_pending_verdicts(info)
 
+        # An earlier attempt already ran the activity body and its output is
+        # waiting on approval: finish that wait instead of starting over, so
+        # the body never runs twice for one call.
+        held = _find_held_completion(info)
+        if held is not None:
+            return await self._resume_held_completion(info, held, session_id)
+
         await self._check_pending_approval(info)
 
         # Clear any stale within-activity abort flag from a prior run reusing the
@@ -284,6 +348,29 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
         )
 
         return result
+
+    async def _resume_held_completion(self, info, held: dict, session_id) -> Any:
+        """Resume an output-time approval wait without re-running the body.
+
+        Re-sends the held ActivityCompleted event — Core answers a stored event
+        with its current verdict — and enforces it like any completion verdict:
+        still pending waits again, a stop verdict fails or terminates, and
+        approval releases the held result exactly as it was produced.
+        """
+        verdict = await self._send_activity_event(
+            info,
+            WorkflowEventType.ACTIVITY_COMPLETED.value,
+            multi_agent_session_id=session_id,
+            **held["event"],
+        )
+        if verdict is None:
+            # Core unreachable under fail_open: a result still awaiting a
+            # decision is never released on an error.
+            from .hitl import raise_approval_pending
+
+            raise_approval_pending("Failed to check approval status, retrying...")
+        await self._enforce_verdict(verdict, info, "activity_end", held=held)
+        return _held_result(held)
 
     async def _consume_completed_halt(self, info) -> None:
         """Exception-path safety net: a completed-hook stop recorded during user
@@ -401,9 +488,18 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
                 return []
 
     async def _enforce_verdict(
-        self, verdict_response: GovernanceVerdictResponse, info, context: str
+        self,
+        verdict_response: GovernanceVerdictResponse,
+        info,
+        context: str,
+        held: Optional[dict] = None,
     ) -> None:
-        """Enforce a governance verdict (HITL, BLOCK, HALT, guardrails)."""
+        """Enforce a governance verdict (HITL, BLOCK, HALT, guardrails).
+
+        ``held`` is the finished activity's result for a completion verdict; a
+        REQUIRE_APPROVAL then parks it with the activity, so the retry waits
+        for the decision and releases it instead of re-running the body.
+        """
         from .hitl import raise_approval_pending, should_skip_hitl
 
         # An exact BLOCK with a valid patch requests a workflow restart and
@@ -427,9 +523,12 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
                 hitl_enabled=self._config.hitl_enabled,
                 skip_types=self._config.skip_hitl_activity_types,
             ):
-                self._state.mark_pending_approval(
-                    info.workflow_id, info.workflow_run_id, info.activity_id
-                )
+                if held is not None:
+                    activity.heartbeat({_HELD_COMPLETION_KEY: held})
+                else:
+                    self._state.mark_pending_approval(
+                        info.workflow_id, info.workflow_run_id, info.activity_id
+                    )
                 activity.logger.info(
                     f"Pending approval stored: workflow_id={info.workflow_id}"
                 )
@@ -604,6 +703,17 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
 
         was_aborted = base_aborted or completed_stop is not None
 
+        completed_event = dict(
+            status=status,
+            start_time=start_time,
+            end_time=end_time,
+            duration_ms=(end_time - start_time) * 1000,
+            span_count=0,
+            spans=[],
+            activity_input=activity_input,
+            activity_output=activity_output,
+            error=error,
+        )
         completed_verdict = None
         if was_aborted:
             activity.logger.info(
@@ -614,21 +724,21 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
                 info,
                 WorkflowEventType.ACTIVITY_COMPLETED.value,
                 multi_agent_session_id=multi_agent_session_id,
-                status=status,
-                start_time=start_time,
-                end_time=end_time,
-                duration_ms=(end_time - start_time) * 1000,
-                span_count=0,
-                spans=[],
-                activity_input=activity_input,
-                activity_output=activity_output,
-                error=error,
+                **completed_event,
             )
 
+        released = self._apply_output_redaction(completed_verdict, result)
         if completed_verdict:
-            await self._enforce_verdict(completed_verdict, info, "activity_end")
+            held = (
+                _hold_completion(released, completed_event)
+                if completed_verdict.verdict.requires_approval()
+                else None
+            )
+            await self._enforce_verdict(
+                completed_verdict, info, "activity_end", held=held
+            )
 
-        return self._apply_output_redaction(completed_verdict, result)
+        return released
 
     async def _send_activity_event(
         self, info, event_type: str, multi_agent_session_id=None, **extra
