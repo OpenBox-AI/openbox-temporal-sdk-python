@@ -3,8 +3,8 @@ on_api_error; every fail-open is logged at ERROR.
 
 Refusal contract (core PR #258): HTTP 401/402/403, or any body with
 ``refusal: true``, blocks whatever ``on_api_error`` says and is never retried.
-Timeouts, network errors and 5xx are retried within ``api_timeout``; other 4xx
-are not retried. A real local HTTP server stands in for Core — no HTTP mocks.
+Timeouts, network errors and 5xx are retried within ``api_timeout`` — the first
+attempt gets all of it, retries only what is left; other 4xx are not retried. A real local HTTP server stands in for Core — no HTTP mocks.
 """
 
 from __future__ import annotations
@@ -87,6 +87,9 @@ class ScriptedCore:
                 status, payload, delay = core.script(self.path, body, nth)
                 if delay:
                     time.sleep(delay)
+                if status is None:
+                    self.close_connection = True  # drop it: a fast network failure
+                    return
                 self._respond(status, payload)
 
             def _respond(self, code, payload):
@@ -189,7 +192,16 @@ async def test_approval_poll_refusal_rejects_instead_of_pending(core_factory, st
 # ── Outages: retried inside the timeout, then on_api_error, loudly ────────
 
 
-async def test_timeout_retried_then_fail_open_logs_error(core_factory, caplog):
+async def test_slow_but_healthy_core_answers_on_the_first_attempt(core_factory):
+    """The first attempt gets the whole governance timeout, as before."""
+    core, url = core_factory(always(200, {"verdict": "block", "reason": "slow"}, delay=0.8))
+    client = GovernanceClient(api_url=url, api_key="obx_test_slow", timeout=1.2)
+    verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict.verdict is Verdict.BLOCK
+    assert len(core.evaluate_requests()) == 1
+
+
+async def test_slow_timeout_is_not_retried_then_fail_open_logs_error(core_factory, caplog):
     core, url = core_factory(always(200, {"verdict": "block"}, delay=1.5))
     client = GovernanceClient(api_url=url, api_key="obx_test_outage", timeout=1.2)
 
@@ -198,19 +210,30 @@ async def test_timeout_retried_then_fail_open_logs_error(core_factory, caplog):
         verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
 
     assert verdict is None  # fail_open: allowed …
-    assert len(core.evaluate_requests()) >= 2  # … after retrying the timeout …
-    assert time.monotonic() - started < 1.2 + 0.5  # … inside the existing budget …
+    assert len(core.evaluate_requests()) == 1  # … the timeout used the whole budget …
+    assert time.monotonic() - started < 1.2 + 0.5  # … so no extra latency …
     assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)  # … loudly
 
 
-async def test_timeout_retried_then_fail_closed_halts(core_factory):
+async def test_slow_timeout_under_fail_closed_halts(core_factory):
     core, url = core_factory(always(200, {"verdict": "allow"}, delay=1.5))
     client = GovernanceClient(
         api_url=url, api_key="obx_test_outage", timeout=1.2, on_api_error="fail_closed"
     )
     verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
     assert verdict.verdict is Verdict.HALT
-    assert len(core.evaluate_requests()) >= 2
+    assert len(core.evaluate_requests()) == 1
+
+
+async def test_dropped_connection_retried_then_fail_open_logs_error(core_factory, caplog):
+    core, url = core_factory(always(None))
+    with caplog.at_level(logging.ERROR):
+        verdict = await GovernanceClient(api_url=url, api_key="obx_test_outage").evaluate_event(
+            {"event_type": "ActivityStarted"}
+        )
+    assert verdict is None
+    assert len(core.evaluate_requests()) == 3
+    assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
 
 
 async def test_503_retried_then_succeeds_with_one_idempotency_key(core_factory):
