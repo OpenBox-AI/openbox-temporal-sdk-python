@@ -140,9 +140,12 @@ async def _handle_stop_verdict(
 
 def _handle_api_error(event_type: str, error_msg: str, on_api_error: str) -> dict:
     """Handle non-200 responses or exceptions based on error policy."""
-    logger.warning(f"Governance API error for {event_type}: {error_msg}")
     if on_api_error == "fail_closed":
+        logger.error(f"Governance API error for {event_type} (fail_closed): {error_msg}")
         raise GovernanceAPIError(error_msg)
+    from .client import log_fail_open
+
+    log_fail_open(f"{event_type}: {error_msg}")
     return {"success": False, "error": error_msg}
 
 
@@ -215,57 +218,60 @@ class GovernanceActivities:
                         on_api_error,
                     )
             else:
-                # Sign once over the exact bytes we transmit (timestamp included).
+                from openbox_core.client import status_detail
+                from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
+
+                from .client import post_with_outage_retry, refusal_verdict
+
+                # Signed over the exact bytes we transmit (timestamp included),
+                # once per attempt: nonces/jtis are single-use.
                 if self._okta_identity is not None:
                     from .request_signing import prepare_okta_signed_request
 
-                    headers, body = prepare_okta_signed_request(
-                        "POST",
-                        "/api/v2/governance/evaluate",
-                        payload,
-                        api_key=self._api_key,
-                        okta_identity=self._okta_identity,
-                    )
+                    def prepare():
+                        return prepare_okta_signed_request(
+                            "POST",
+                            "/api/v2/governance/evaluate",
+                            payload,
+                            api_key=self._api_key,
+                            okta_identity=self._okta_identity,
+                        )
+
                     evaluate_url = f"{self._api_url}/api/v2/governance/evaluate"
                 else:
                     from .request_signing import prepare_signed_request
 
-                    headers, body = prepare_signed_request(
-                        "POST",
-                        "/api/v1/governance/evaluate",
-                        payload,
-                        api_key=self._api_key,
-                        agent_did=self._agent_did,
-                        signer=self._signer,
-                    )
-                    evaluate_url = f"{self._api_url}/api/v1/governance/evaluate"
-
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.post(
-                        evaluate_url,
-                        content=body,
-                        headers=headers,
-                    )
-
-                    # Okta (v2) 401/403 fails closed unconditionally (proposal
-                    # §13.6) — never routed through the fail_open/fail_closed
-                    # _handle_api_error policy branch below, which would let a
-                    # revoked/misconfigured Okta identity silently continue.
-                    if self._okta_identity is not None and response.status_code in (
-                        401,
-                        403,
-                    ):
-                        from .client import _raise_okta_auth_failure
-
-                        _raise_okta_auth_failure(response)
-
-                    if response.status_code != 200:
-                        return _handle_api_error(
-                            event_type,
-                            f"HTTP {response.status_code}: {response.text}",
-                            on_api_error,
+                    def prepare():
+                        return prepare_signed_request(
+                            "POST",
+                            "/api/v1/governance/evaluate",
+                            payload,
+                            api_key=self._api_key,
+                            agent_did=self._agent_did,
+                            signer=self._signer,
                         )
 
+                    evaluate_url = f"{self._api_url}/api/v1/governance/evaluate"
+
+                try:
+                    async with httpx.AsyncClient(timeout=timeout) as client:
+                        response = await post_with_outage_retry(
+                            client, evaluate_url, prepare, timeout
+                        )
+                except CoreGovernanceAPIError as e:
+                    # Timeouts / network errors / 5xx outlasted the retries.
+                    return _handle_api_error(event_type, str(e), on_api_error)
+
+                # A refusal (401/402/403 or refusal: true) blocks in every
+                # mode, whatever on_api_error says — through the same BLOCK
+                # path as a policy verdict.
+                parsed = refusal_verdict(response)
+                if parsed is None:
+                    if response.status_code != 200:
+                        # 400/404/409/413/422 (and other non-200): not retried.
+                        return _handle_api_error(
+                            event_type, status_detail(response), on_api_error
+                        )
                     parsed = GovernanceVerdictResponse.from_dict(response.json())
 
             verdict = parsed.verdict
@@ -310,16 +316,12 @@ class GovernanceActivities:
             )
 
         except (GovernanceAPIError, ApplicationError, OpenBoxAuthError):
-            # OpenBoxAuthError (raised by `_raise_okta_auth_failure` for an
-            # Okta 401/403 above) must propagate unconditionally — proposal
-            # §13.6 fails closed regardless of `on_api_error`, never
+            # OpenBoxAuthError (a v3 workload auth failure surfaced by
+            # GovernanceClient) must propagate unconditionally — never
             # laundered into the generic error-dict/GovernanceAPIError below.
             raise
         except Exception as e:
-            logger.warning(f"Failed to send {event_type} event: {e}")
-            if on_api_error == "fail_closed":
-                raise GovernanceAPIError(str(e))
-            return {"success": False, "error": str(e)}
+            return _handle_api_error(event_type, f"Failed to send event: {e}", on_api_error)
 
 
 def build_governance_activities(

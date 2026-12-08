@@ -71,28 +71,63 @@ def _extract_reason_code(body: Optional[bytes]) -> Optional[str]:
     return code if isinstance(code, str) else None
 
 
-def _raise_okta_auth_failure(response: Any) -> None:
-    """Raise an actionable auth error for a 401/403 v2 (Okta) response.
+def refusal_verdict(response: Any) -> Optional[GovernanceVerdictResponse]:
+    """BLOCK verdict for a Core refusal, else None.
 
-    Delegates reason-code CLASSIFICATION to the base SDK's own
-    ``map_signing_error`` (contract §7's full v2 code set) but always raises
-    THIS package's own ``OpenBoxSigningError``/``OpenBoxAuthError`` type, so
-    callers catching ``openbox.errors.*`` work identically for v1 and v2
-    (proposal §13.6 — 401/403 are hard authentication failures, never
-    laundered into a fallback ALLOW or "still pending").
+    A refusal is HTTP 401/402/403 or any body with ``refusal: true`` (base SDK
+    ``classify_refusal``). It always blocks, whatever ``on_api_error`` says,
+    and is never retried: the same request gets the same answer until a key,
+    plan or licence changes. Returned as a BLOCK verdict so every caller
+    enforces it through its existing non-retryable GovernanceBlock path. A
+    signing ``reason_code`` (Okta/DID) keeps its actionable guidance.
     """
-    from .errors import OpenBoxAuthError, OpenBoxSigningError
+    from openbox_core.errors import classify_refusal
 
-    reason_code = _extract_reason_code(getattr(response, "content", None))
-    if reason_code:
-        from openbox_core.errors import map_signing_error as core_map_signing_error
+    detail = None
+    if response.status_code in (401, 403):
+        reason_code = _extract_reason_code(getattr(response, "content", None))
+        if reason_code:
+            from openbox_core.errors import map_signing_error as core_map_signing_error
 
-        core_exc = core_map_signing_error(reason_code)
-        raise OpenBoxSigningError(str(core_exc), reason_code) from core_exc
-    raise OpenBoxAuthError(
-        f"Authentication rejected (HTTP {response.status_code}). "
-        "Check your API key at dashboard.openbox.ai"
+            detail = str(core_map_signing_error(reason_code))
+    refusal = classify_refusal(
+        response.status_code, getattr(response, "content", None), detail=detail
     )
+    if refusal is None:
+        return None
+    logger.error("OpenBox Core refused the request — action blocked: %s", refusal.reason)
+    return GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason=refusal.reason)
+
+
+async def post_with_outage_retry(http: Any, url: str, prepare, timeout: float) -> Any:
+    """POST with the base SDK's outage retry inside ``timeout``.
+
+    ``prepare()`` returns ``(headers, body)`` and runs once per attempt —
+    nonces/jtis are single-use, so every attempt is re-signed. All attempts
+    share one Idempotency-Key, so Core replays the original verdict for an
+    event it already applied. Returns the first non-outage response; raises
+    base ``GovernanceAPIError`` once timeouts/network errors/5xx outlast the
+    attempts or the budget.
+    """
+    import uuid
+
+    from openbox_core.client import IDEMPOTENCY_HEADER, asend_with_outage_retry
+
+    idempotency_key = uuid.uuid4().hex
+
+    async def send(attempt_timeout: float) -> Any:
+        headers, body = prepare()
+        headers[IDEMPOTENCY_HEADER] = idempotency_key
+        return await http.post(url, content=body, headers=headers, timeout=attempt_timeout)
+
+    return await asend_with_outage_retry(send, timeout)
+
+
+def log_fail_open(error_msg: str) -> None:
+    """Every fail-open is logged at ERROR — a bypass is never silent."""
+    from openbox_core.client import FAIL_OPEN_LOG_MESSAGE
+
+    logger.error(FAIL_OPEN_LOG_MESSAGE, error_msg)
 
 
 class GovernanceClient:
@@ -158,19 +193,14 @@ class GovernanceClient:
 
         Returns:
             GovernanceVerdictResponse on success.
-            None on API error with fail_open policy.
+            GovernanceVerdictResponse(BLOCK) when Core refuses (401/402/403 or
+                ``refusal: true``) — in every mode, whatever on_api_error says.
+            None on API error with fail_open policy (logged at ERROR), after
+                timeouts / network errors / 5xx were retried within the timeout.
             GovernanceVerdictResponse(HALT) on API error with fail_closed policy.
-
-        Raises:
-            OpenBoxAuthError / OpenBoxSigningError: Okta (v2) mode ONLY — a
-                401/403 fails closed unconditionally (proposal §13.6), never
-                laundered into a fallback ALLOW. v1/unsigned mode preserves
-                its existing (`_handle_api_error`) behavior unchanged.
         """
         # Lazy import — avoids Temporal sandbox restrictions at module level
         import httpx
-
-        from .errors import OpenBoxAuthError
 
         if self._workload_client is not None:
             try:
@@ -188,78 +218,74 @@ class GovernanceClient:
         if self._okta_identity is not None:
             from .request_signing import prepare_okta_signed_request
 
-            headers, body = prepare_okta_signed_request(
-                "POST",
-                _EVALUATE_PATH_V2,
-                payload,
-                api_key=self._api_key,
-                okta_identity=self._okta_identity,
-            )
+            def prepare():
+                return prepare_okta_signed_request(
+                    "POST",
+                    _EVALUATE_PATH_V2,
+                    payload,
+                    api_key=self._api_key,
+                    okta_identity=self._okta_identity,
+                )
+
             evaluate_path = _EVALUATE_PATH_V2
         else:
             from .request_signing import prepare_signed_request
 
-            headers, body = prepare_signed_request(
-                "POST",
-                _EVALUATE_PATH,
-                payload,
-                api_key=self._api_key,
-                agent_did=self._agent_did,
-                signer=self._signer,
-            )
+            def prepare():
+                return prepare_signed_request(
+                    "POST",
+                    _EVALUATE_PATH,
+                    payload,
+                    api_key=self._api_key,
+                    agent_did=self._agent_did,
+                    signer=self._signer,
+                )
+
             evaluate_path = _EVALUATE_PATH
+
+        from openbox_core.client import status_detail
+        from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
 
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
-                    f"{self._api_url}{evaluate_path}",
-                    content=body,
-                    headers=headers,
+                response = await post_with_outage_retry(
+                    client, f"{self._api_url}{evaluate_path}", prepare, self._timeout
                 )
-
-                if self._okta_identity is not None and response.status_code in (
-                    401,
-                    403,
-                ):
-                    _raise_okta_auth_failure(response)
-
-                if response.status_code >= 400:
-                    error_msg = f"HTTP {response.status_code}"
-                    logger.warning(f"Governance API error: {error_msg}")
-                    return self._handle_api_error(f"Governance API error: {error_msg}")
-
-                if response.status_code == 200:
-                    try:
-                        data = response.json()
-                        logger.info(
-                            f"Governance response: verdict={data.get('verdict') or data.get('action', 'unknown')}, "
-                            f"reason={data.get('reason')}"
-                        )
-                        verdict = GovernanceVerdictResponse.from_dict(data)
-                        if verdict.verdict.should_stop():
-                            logger.info(
-                                f"Governance blocked: {verdict.reason} (policy: {verdict.policy_id})"
-                            )
-                        if verdict.guardrails_result:
-                            logger.info(
-                                f"Guardrails redaction: input_type={verdict.guardrails_result.input_type}"
-                            )
-                        return verdict
-                    except Exception as e:
-                        logger.warning(f"Failed to parse governance response: {e}")
-
-                return None
-
-        except OpenBoxAuthError:
-            # Raised by `_raise_okta_auth_failure` above (a 401/403 in Okta
-            # mode) — an authentication failure, never a network error
-            # (proposal §13.6). Must propagate, never be laundered into a
-            # fallback ALLOW/HALT via `_handle_api_error` below.
-            raise
+        except CoreGovernanceAPIError as e:
+            # Timeouts / network errors / 5xx outlasted the retries.
+            return self._handle_api_error(str(e))
         except Exception as e:
             error_msg = str(e) if str(e) else repr(e)
-            logger.warning(f"Governance API error ({type(e).__name__}): {error_msg}")
-            return self._handle_api_error(f"Governance API error: {error_msg}")
+            return self._handle_api_error(
+                f"Governance API error ({type(e).__name__}): {error_msg}"
+            )
+
+        refused = refusal_verdict(response)
+        if refused is not None:
+            return refused
+
+        if response.status_code >= 400:
+            # 400/404/409/413/422: a request error — not retried.
+            return self._handle_api_error(
+                f"Governance API rejected the request: {status_detail(response)}"
+            )
+
+        try:
+            data = response.json()
+        except Exception as e:
+            return self._handle_api_error(f"Governance API returned unparseable body: {e}")
+        logger.info(
+            f"Governance response: verdict={data.get('verdict') or data.get('action', 'unknown')}, "
+            f"reason={data.get('reason')}"
+        )
+        verdict = GovernanceVerdictResponse.from_dict(data)
+        if verdict.verdict.should_stop():
+            logger.info(f"Governance blocked: {verdict.reason} (policy: {verdict.policy_id})")
+        if verdict.guardrails_result:
+            logger.info(
+                f"Guardrails redaction: input_type={verdict.guardrails_result.input_type}"
+            )
+        return verdict
 
     async def poll_approval(
         self, workflow_id: str, run_id: str, activity_id: str
@@ -269,15 +295,11 @@ class GovernanceClient:
         Returns dict with verdict/action and optional fields, or None on failure.
         Sets expired=True in the dict if approval_expiration_time has passed.
 
-        Raises:
-            OpenBoxAuthError / OpenBoxSigningError: Okta (v2) mode ONLY — a
-                401/403 fails closed unconditionally (proposal §13.6) rather
-                than being read as "still pending" and retried forever.
+        A Core refusal (401/402/403 or ``refusal: true``) returns a BLOCK
+        decision in every mode — never "still pending" polled forever.
         """
         # Lazy import — avoids Temporal sandbox restrictions at module level
         import httpx
-
-        from .errors import OpenBoxAuthError
 
         payload = {
             "workflow_id": workflow_id,
@@ -291,6 +313,11 @@ class GovernanceClient:
                     workflow_id, run_id, activity_id
                 )
             except Exception as exc:
+                from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
+
+                if isinstance(exc, CoreRefusedError):
+                    # A refusal is never "still pending": reject the approval now.
+                    return {"verdict": Verdict.BLOCK.value, "reason": exc.reason}
                 self._handle_workload_error(exc)
                 return None
             return dict(result.raw) if result is not None else None
@@ -326,32 +353,26 @@ class GovernanceClient:
                     content=body,
                     headers=headers,
                 )
-
-                if self._okta_identity is not None and response.status_code in (
-                    401,
-                    403,
-                ):
-                    _raise_okta_auth_failure(response)
-
-                if response.status_code == 200:
-                    data = response.json()
-                    logger.info(f"Approval status response: {data}")
-                    _check_expiration(data)
-                    return data
-
-                logger.warning(
-                    f"Failed to get approval status: HTTP {response.status_code}"
-                )
-                return None
-
-        except OpenBoxAuthError:
-            # Raised by `_raise_okta_auth_failure` above — must propagate
-            # (proposal §13.6: never read a hard auth failure as "still
-            # pending" and keep polling forever).
-            raise
         except Exception as e:
             logger.warning(f"Failed to poll approval status: {e}")
             return None
+
+        refused = refusal_verdict(response)
+        if refused is not None:
+            # A refusal is never "still pending": reject the approval now.
+            return {"verdict": refused.verdict.value, "reason": refused.reason}
+
+        if response.status_code != 200:
+            logger.warning(f"Failed to get approval status: HTTP {response.status_code}")
+            return None
+        try:
+            data = response.json()
+        except Exception as e:
+            logger.warning(f"Failed to poll approval status: {e}")
+            return None
+        logger.info(f"Approval status response: {data}")
+        _check_expiration(data)
+        return data
 
     async def close(self) -> None:
         """Close the shared base client used for v3 workload requests."""
@@ -365,12 +386,16 @@ class GovernanceClient:
         """Translate base-SDK v3 errors into this package's public errors."""
 
         from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
+        from openbox_core.errors import GovernanceRefusedError as CoreGovernanceRefusedError
         from openbox_core.errors import OpenBoxAuthError as CoreOpenBoxAuthError
         from openbox_core.errors import OpenBoxNetworkError as CoreOpenBoxNetworkError
         from openbox_core.errors import OpenBoxSigningError as CoreOpenBoxSigningError
 
         from .errors import OpenBoxAuthError, OpenBoxSigningError
 
+        if isinstance(exc, CoreGovernanceRefusedError):
+            # Already logged at ERROR by the base client; blocks in every mode.
+            return GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason=exc.reason)
         if isinstance(exc, CoreOpenBoxSigningError):
             raise OpenBoxSigningError(
                 str(exc), getattr(exc, "reason_code", None)
@@ -384,7 +409,11 @@ class GovernanceClient:
     def _handle_api_error(self, error_msg: str) -> Optional[GovernanceVerdictResponse]:
         """Apply on_api_error policy. Returns None (fail_open) or HALT (fail_closed)."""
         if self._on_api_error == "fail_closed":
+            logger.error(
+                "OpenBox governance unavailable — action blocked (fail_closed): %s", error_msg
+            )
             return GovernanceVerdictResponse(verdict=Verdict.HALT, reason=error_msg)
+        log_fail_open(error_msg)
         return None
 
     @staticmethod
