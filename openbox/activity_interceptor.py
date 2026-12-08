@@ -25,6 +25,9 @@ from .types import rfc3339_now as _rfc3339_now
 # details across its retry attempts on the server, so the attempt that resumes
 # the wait finds the result there whichever worker runs it.
 _HELD_COMPLETION_KEY = "openbox_held_completion"
+# Temporal's default payload size limit (limit.blobSize.error). Heartbeat
+# details above it are not persisted.
+_HELD_COMPLETION_MAX_BYTES = 2 * 1024 * 1024
 
 
 def _deep_update_dataclass(obj: Any, data: dict, _logger=None) -> None:
@@ -84,6 +87,7 @@ from .client import GovernanceClient
 from .config import GovernanceConfig
 from .core_adapter import core_activity_scope, get_core_context_store
 from .errors import (
+    GOVERNANCE_BLOCK_ERROR_TYPE,
     GOVERNANCE_PATCH_ERROR_TYPE,
     GovernanceBlockedError,
     GovernanceHaltError,
@@ -168,12 +172,6 @@ def _hold_completion(result: Any, completed_event: dict) -> dict:
     """Record of a finished activity whose output awaits approval: the result
     exactly as the worker's payload converter encodes it, plus the
     ActivityCompleted fields to re-send when the wait resumes.
-
-    ponytail: the record rides in the activity's heartbeat details, so the
-    result payload (base64) and the serialized input/output must together fit
-    Temporal's per-payload size limit (2 MB by default), and local activities
-    keep no heartbeat details at all. In either case the record is lost and
-    the retry runs the activity body again, as it did before holding existed.
     """
     payload = activity.payload_converter().to_payloads([result])[0]
     return {
@@ -186,6 +184,39 @@ def _hold_completion(result: Any, completed_event: dict) -> dict:
         },
         "event": json.loads(json.dumps(completed_event, default=str)),
     }
+
+
+def _park_held_completion(info, held: dict) -> None:
+    """Store the held completion with the activity for the retry to resume.
+
+    Fails closed where it cannot be stored: a local activity keeps no
+    heartbeat details, and a record over the limit is never persisted. Either
+    way the retry would find nothing and run the activity body again, so the
+    output is withheld and the activity fails without retrying.
+
+    ponytail: the size check uses Temporal's default payload limit on the
+    converter's encoding; a server configured below it, or a payload codec
+    that grows the record past it, still loses the hold.
+    """
+    details = {_HELD_COMPLETION_KEY: held}
+    size = sum(
+        p.ByteSize() for p in activity.payload_converter().to_payloads([details])
+    )
+    if info.is_local or size > _HELD_COMPLETION_MAX_BYTES:
+        from temporalio.exceptions import ApplicationError
+
+        why = (
+            "a local activity cannot hold its result across retries"
+            if info.is_local
+            else f"the result is too large to hold across retries ({size} bytes)"
+        )
+        raise ApplicationError(
+            f"Governance blocked: output approval cannot be awaited without "
+            f"running the activity again ({why}); result withheld",
+            type=GOVERNANCE_BLOCK_ERROR_TYPE,
+            non_retryable=True,
+        )
+    activity.heartbeat(details)
 
 
 def _held_result(held: dict) -> RawValue:
@@ -524,7 +555,7 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
                 skip_types=self._config.skip_hitl_activity_types,
             ):
                 if held is not None:
-                    activity.heartbeat({_HELD_COMPLETION_KEY: held})
+                    _park_held_completion(info, held)
                 else:
                     self._state.mark_pending_approval(
                         info.workflow_id, info.workflow_run_id, info.activity_id

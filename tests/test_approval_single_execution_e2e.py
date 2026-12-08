@@ -192,19 +192,42 @@ async def create_invoice(amount: int) -> dict:
     return {"invoice_id": f"inv-{run_number}", "amount": amount}
 
 
+@activity.defn(name=GOVERNED_ACTIVITY)
+async def create_large_invoice(amount: int) -> dict:
+    """A result that fits Temporal's payload limit on its own, but not twice
+    over (the held record carries the encoded result and the output)."""
+    run_number = ToolBody.run()
+    return {"invoice_id": f"inv-{run_number}", "pdf": "x" * (1100 * 1024)}
+
+
+_RETRY = RetryPolicy(
+    initial_interval=timedelta(milliseconds=100),
+    backoff_coefficient=1.0,
+    maximum_attempts=40,
+)
+
+
 @workflow.defn
 class InvoiceWorkflow:
     @workflow.run
     async def run(self, amount: int) -> dict:
         return await workflow.execute_activity(
-            create_invoice,
+            GOVERNED_ACTIVITY,
             amount,
             start_to_close_timeout=timedelta(seconds=10),
-            retry_policy=RetryPolicy(
-                initial_interval=timedelta(milliseconds=100),
-                backoff_coefficient=1.0,
-                maximum_attempts=40,
-            ),
+            retry_policy=_RETRY,
+        )
+
+
+@workflow.defn
+class LocalInvoiceWorkflow:
+    @workflow.run
+    async def run(self, amount: int) -> dict:
+        return await workflow.execute_local_activity(
+            GOVERNED_ACTIVITY,
+            amount,
+            start_to_close_timeout=timedelta(seconds=10),
+            retry_policy=_RETRY,
         )
 
 
@@ -216,12 +239,12 @@ def _plugin(core_url: str):
         return OpenBoxPlugin(openbox_url=core_url, openbox_api_key=credential)
 
 
-def _worker(env, core_url, task_queue):
+def _worker(env, core_url, task_queue, tool=create_invoice):
     return Worker(
         env.client,
         task_queue=task_queue,
-        workflows=[InvoiceWorkflow],
-        activities=[create_invoice],
+        workflows=[InvoiceWorkflow, LocalInvoiceWorkflow],
+        activities=[tool],
         plugins=[_plugin(core_url)],
     )
 
@@ -239,23 +262,29 @@ def reset_tool_body():
     ToolBody.reset()
 
 
-async def _run(env, core, *, expect_failure=False):
+async def _run(
+    env, core, *, expect_failure=False, wf=InvoiceWorkflow, tool=create_invoice
+):
+    """Run the workflow; on expected failure, return the innermost cause."""
     server = core.serve()
     url = f"http://127.0.0.1:{server.server_address[1]}"
     task_queue = f"tq-{uuid.uuid4()}"
     try:
-        async with _worker(env, url, task_queue):
+        async with _worker(env, url, task_queue, tool):
             run = env.client.execute_workflow(
-                InvoiceWorkflow.run,
+                wf.run,
                 120,
                 id=f"wf-{uuid.uuid4()}",
                 task_queue=task_queue,
                 execution_timeout=timedelta(seconds=60),
             )
             if expect_failure:
-                with pytest.raises(WorkflowFailureError):
+                with pytest.raises(WorkflowFailureError) as failure:
                     await run
-                return None
+                cause = failure.value.cause
+                while getattr(cause, "cause", None) is not None:
+                    cause = cause.cause
+                return cause
             return await run
     finally:
         server.shutdown()
@@ -312,15 +341,74 @@ class TestOneApprovedToolCallRunsTheToolOnce:
 
         assert ToolBody.executions == 0
 
-    async def test_rejected_output_is_withheld_and_the_tool_not_rerun(self, env):
+    # Core stores a rejection as HALT, and its scheduler turns an approval
+    # whose window ran out into HALT ("approval request expired"): both reach
+    # the waiting retry as the replayed verdict of the held event.
+    @pytest.mark.parametrize("decision", ["reject", "expire"])
+    async def test_rejected_or_expired_output_is_withheld_and_the_tool_not_rerun(
+        self, env, decision
+    ):
         core = FakeCore(
             approval_on={STARTED, COMPLETED},
-            decisions={STARTED: "approve", COMPLETED: "reject"},
+            decisions={STARTED: "approve", COMPLETED: decision},
         )
 
         await _run(env, core, expect_failure=True)
 
         assert ToolBody.executions == 1
+
+    async def test_output_approval_never_decided_withholds_and_never_reruns(self, env):
+        """Nobody decides the output approval: every retry waits again, none
+        runs the tool, and when the retries run out the result is withheld."""
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: None},
+        )
+
+        cause = await _run(env, core, expect_failure=True)
+
+        assert ToolBody.executions == 1
+        assert getattr(cause, "type", None) == "ApprovalPending"
+        completed_attempts = [a for t, a in core.evaluate_calls if t == COMPLETED]
+        assert len(completed_attempts) > 30  # it kept waiting across retries
+        assert [a for t, a in core.evaluate_calls if t == STARTED] == [1, 2]
+
+
+class TestOutputApprovalThatCannotBeHeldFailsClosed:
+    """Where the result cannot be held across retries, a retry would run the
+    tool again. The output is withheld and the activity fails, never re-run."""
+
+    async def test_local_activity(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "approve"},
+        )
+
+        cause = await _run(env, core, expect_failure=True, wf=LocalInvoiceWorkflow)
+
+        assert ToolBody.executions == 1
+        assert cause.type == "GovernanceBlock"
+        assert cause.non_retryable is True
+
+    async def test_result_too_large_to_hold(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "approve"},
+        )
+
+        cause = await _run(env, core, expect_failure=True, tool=create_large_invoice)
+
+        assert ToolBody.executions == 1
+        assert cause.type == "GovernanceBlock"
+        assert "too large" in str(cause)
+
+    async def test_start_only_approval_on_a_local_activity_still_runs(self, env):
+        core = FakeCore(approval_on={STARTED}, decisions={STARTED: "approve"})
+
+        result = await _run(env, core, wf=LocalInvoiceWorkflow)
+
+        assert ToolBody.executions == 1
+        assert result == {"invoice_id": "inv-1", "amount": 120}
 
 
 class TestHeldResultSurvivesAWorkerChange:
