@@ -25,7 +25,7 @@ import json
 import threading
 import uuid
 from datetime import timedelta
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 
 import pytest
@@ -56,6 +56,7 @@ class FakeCore:
         self.order = []  # insertion order of the event keys
         self.approval_requests = []  # event_type of each approval opened
         self.evaluate_calls = []  # (event_type, attempt) of activity events
+        self.request_ids = []  # (event_type, X-Request-ID) of activity events
         self.polls = 0
 
     # -- model ------------------------------------------------------------
@@ -150,20 +151,31 @@ class FakeCore:
                     else:
                         self._respond(200, status)
                 else:
+                    if body.get("activity_id") and not body.get("hook_trigger"):
+                        with core.lock:
+                            core.request_ids.append(
+                                (
+                                    body.get("event_type"),
+                                    self.headers.get("X-Request-ID"),
+                                )
+                            )
                     self._respond(200, core.evaluate(body))
 
             def _respond(self, code, payload):
                 data = json.dumps(payload).encode("utf-8")
-                self.send_response(code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass  # the worker went away mid-request
 
             def log_message(self, *args):
                 pass
 
-        server = HTTPServer(("127.0.0.1", 0), Handler)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         return server
 
@@ -194,10 +206,59 @@ async def create_invoice(amount: int) -> dict:
 
 @activity.defn(name=GOVERNED_ACTIVITY)
 async def create_large_invoice(amount: int) -> dict:
-    """A result that fits Temporal's payload limit on its own, but not twice
-    over (the held record carries the encoded result and the output)."""
+    """A result that fits Temporal's payload limit on its own, but not once
+    base64-encoded into the held record."""
     run_number = ToolBody.run()
-    return {"invoice_id": f"inv-{run_number}", "pdf": "x" * (1100 * 1024)}
+    return {"invoice_id": f"inv-{run_number}", "pdf": "x" * (1600 * 1024)}
+
+
+@activity.defn(name=GOVERNED_ACTIVITY)
+async def lookup_customer(amount: int) -> dict:
+    ToolBody.run()
+    return {"name": "Jane Roe", "ssn": "123-45-6789", "amount": amount}
+
+
+class RedactingCore(FakeCore):
+    """Core whose output guardrail redacts the SSN of the governed activity."""
+
+    def evaluate(self, body):
+        out = super().evaluate(body)
+        if (
+            body.get("event_type") == COMPLETED
+            and body.get("activity_type") == GOVERNED_ACTIVITY
+        ):
+            out["guardrails_result"] = {
+                "input_type": "activity_output",
+                "redacted_input": {
+                    "name": "Jane Roe",
+                    "ssn": "[REDACTED]",
+                    "amount": 120,
+                },
+                "validation_passed": True,
+            }
+        return out
+
+
+class SlowFirstCompletionCore(FakeCore):
+    """Core that stores the first ActivityCompleted, then is slow to answer it:
+    the window in which the worker can be lost mid-request."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.completed_outputs = []
+        self._slowed = False
+
+    def evaluate(self, body):
+        out = super().evaluate(body)
+        if body.get("event_type") == COMPLETED and body.get("activity_type"):
+            with self.lock:
+                self.completed_outputs.append(body.get("activity_output"))
+                slow, self._slowed = not self._slowed, True
+            if slow:
+                import time
+
+                time.sleep(2.0)
+        return out
 
 
 _RETRY = RetryPolicy(
@@ -409,6 +470,109 @@ class TestOutputApprovalThatCannotBeHeldFailsClosed:
 
         assert ToolBody.executions == 1
         assert result == {"invoice_id": "inv-1", "amount": 120}
+
+
+class TestWorkerLostDuringTheCompletionEvaluate:
+    async def test_retry_resumes_the_held_result_instead_of_rerunning(self, env):
+        """The result is held BEFORE the ActivityCompleted evaluate is sent. A
+        worker lost mid-request (rolling deploy) leaves the hold behind, so the
+        retry releases the output the approver saw — the tool never runs a
+        second time and no unseen output rides on the first approval."""
+        import asyncio
+
+        core = SlowFirstCompletionCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: None},
+        )
+        server = core.serve()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        task_queue = f"tq-{uuid.uuid4()}"
+        try:
+            async with _worker(env, url, task_queue):
+                handle = await env.client.start_workflow(
+                    InvoiceWorkflow.run,
+                    120,
+                    id=f"wf-{uuid.uuid4()}",
+                    task_queue=task_queue,
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for _ in range(200):
+                    if core.completed_outputs:
+                        break
+                    await asyncio.sleep(0.05)
+                assert ToolBody.executions == 1
+                # The worker goes away while that evaluate is still in flight.
+            core.decide(COMPLETED, "approve")
+            async with _worker(env, url, task_queue):
+                result = await handle.result()
+        finally:
+            server.shutdown()
+
+        assert ToolBody.executions == 1
+        assert result == {"invoice_id": "inv-1", "amount": 120}
+        assert core.approval_requests == [STARTED, COMPLETED]
+        assert {o["invoice_id"] for o in core.completed_outputs} == {"inv-1"}
+
+
+class TestHeldOutputIsTheReleasedOne:
+    async def test_pending_hold_carries_the_redacted_output_only(self, env):
+        """While the output approval is pending, the activity's heartbeat
+        details (readable by anyone with namespace access, unless a payload
+        codec encrypts them) hold the REDACTED output, once — never the raw one."""
+        import asyncio
+
+        core = RedactingCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: None},
+        )
+        server = core.serve()
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        task_queue = f"tq-{uuid.uuid4()}"
+        try:
+            async with _worker(env, url, task_queue, tool=lookup_customer):
+                handle = await env.client.start_workflow(
+                    InvoiceWorkflow.run,
+                    120,
+                    id=f"wf-{uuid.uuid4()}",
+                    task_queue=task_queue,
+                    execution_timeout=timedelta(seconds=60),
+                )
+                for _ in range(200):
+                    if core.completion_hold_seen():
+                        break
+                    await asyncio.sleep(0.05)
+                await asyncio.sleep(1.0)  # let a waiting retry park the hold
+                description = await handle.describe()
+                await handle.terminate("test done")
+        finally:
+            server.shutdown()
+
+        details = b"".join(
+            payload.data
+            for pending in description.raw_description.pending_activities
+            for payload in pending.heartbeat_details.payloads
+        ).decode("utf-8", "replace")
+        assert "openbox_held_completion" in details
+        assert "123-45-6789" not in details
+        assert "activity_output" not in details  # the output is stored once
+
+
+class TestOutputApprovalWaitIsMeteredOnce:
+    async def test_every_resend_of_the_held_event_carries_one_request_id(self, env):
+        core = FakeCore(
+            approval_on={STARTED, COMPLETED},
+            decisions={STARTED: "approve", COMPLETED: "approve"},
+            late_reads={COMPLETED: 4},
+        )
+
+        await _run(env, core)
+
+        completed = [rid for event, rid in core.request_ids if event == COMPLETED]
+        started = [rid for event, rid in core.request_ids if event == STARTED]
+        assert len(completed) > 2  # the wait re-sent the event
+        assert len(set(completed)) == 1  # … under one X-Request-ID
+        assert len(set(started)) == 1
+        assert set(started) != set(completed)
 
 
 class TestHeldResultSurvivesAWorkerChange:

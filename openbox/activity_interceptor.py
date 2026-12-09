@@ -169,11 +169,16 @@ def _serialize_fallback(value: Any) -> Any:
 
 
 def _hold_completion(result: Any, completed_event: dict) -> dict:
-    """Record of a finished activity whose output awaits approval: the result
-    exactly as the worker's payload converter encodes it, plus the
-    ActivityCompleted fields to re-send when the wait resumes.
+    """Record of a finished activity whose output may await approval: the
+    result exactly as the worker's payload converter encodes it, plus the
+    other ActivityCompleted fields to re-send when the wait resumes.
+
+    The output is stored ONCE: ``activity_output`` is left out and re-derived
+    from the held result on resume. Once Core has answered, the held result
+    is the released one — after output redaction, never the raw output.
     """
     payload = activity.payload_converter().to_payloads([result])[0]
+    event = {k: v for k, v in completed_event.items() if k != "activity_output"}
     return {
         "result": {
             "metadata": {
@@ -182,8 +187,25 @@ def _hold_completion(result: Any, completed_event: dict) -> dict:
             },
             "data": base64.b64encode(payload.data).decode("ascii"),
         },
-        "event": json.loads(json.dumps(completed_event, default=str)),
+        "event": json.loads(json.dumps(event, default=str)),
     }
+
+
+def _hold_problem(info, details: dict) -> Optional[str]:
+    """Why ``details`` cannot be held with the activity across retries, or None.
+
+    ponytail: the size check uses Temporal's default payload limit on the
+    converter's encoding; a server configured below it, or a payload codec
+    that grows the record past it, still loses the hold.
+    """
+    if info.is_local:
+        return "a local activity cannot hold its result across retries"
+    size = sum(
+        p.ByteSize() for p in activity.payload_converter().to_payloads([details])
+    )
+    if size > _HELD_COMPLETION_MAX_BYTES:
+        return f"the result is too large to hold across retries ({size} bytes)"
+    return None
 
 
 def _park_held_completion(info, held: dict) -> None:
@@ -193,23 +215,12 @@ def _park_held_completion(info, held: dict) -> None:
     heartbeat details, and a record over the limit is never persisted. Either
     way the retry would find nothing and run the activity body again, so the
     output is withheld and the activity fails without retrying.
-
-    ponytail: the size check uses Temporal's default payload limit on the
-    converter's encoding; a server configured below it, or a payload codec
-    that grows the record past it, still loses the hold.
     """
     details = {_HELD_COMPLETION_KEY: held}
-    size = sum(
-        p.ByteSize() for p in activity.payload_converter().to_payloads([details])
-    )
-    if info.is_local or size > _HELD_COMPLETION_MAX_BYTES:
+    why = _hold_problem(info, details)
+    if why is not None:
         from temporalio.exceptions import ApplicationError
 
-        why = (
-            "a local activity cannot hold its result across retries"
-            if info.is_local
-            else f"the result is too large to hold across retries ({size} bytes)"
-        )
         raise ApplicationError(
             f"Governance blocked: output approval cannot be awaited without "
             f"running the activity again ({why}); result withheld",
@@ -219,18 +230,61 @@ def _park_held_completion(info, held: dict) -> None:
     activity.heartbeat(details)
 
 
-def _held_result(held: dict) -> RawValue:
-    """The held result, passed through to the workflow unchanged."""
-    stored = held["result"]
-    return RawValue(
-        Payload(
-            metadata={
-                key: base64.b64decode(value)
-                for key, value in stored["metadata"].items()
-            },
-            data=base64.b64decode(stored["data"]),
-        )
+def _stash_held_completion(info, result: Any, completed_event: dict) -> bool:
+    """Hold the finished result BEFORE asking Core about it.
+
+    If this worker is lost while the ActivityCompleted evaluate is in flight
+    (a deploy, a crash), the retry finds the hold and resumes from it instead
+    of running the body again — Core would otherwise replay the approval of
+    the first output onto a second one. Best effort: False, and nothing
+    stored, where the result cannot be held (see ``_hold_problem``).
+    """
+    if info.is_local:
+        return False
+    try:
+        details = {_HELD_COMPLETION_KEY: _hold_completion(result, completed_event)}
+    except Exception:
+        # The converter cannot encode this result, so the activity cannot
+        # complete with it either; there is nothing worth holding.
+        return False
+    if _hold_problem(info, details) is not None:
+        return False
+    activity.heartbeat(details)
+    return True
+
+
+def _clear_held_completion() -> None:
+    """Overwrite the hold with an empty marker before the activity fails, so
+    a withheld (rejected, expired, blocked) output does not linger in its
+    heartbeat details."""
+    activity.heartbeat({_HELD_COMPLETION_KEY: None})
+
+
+def _withholds(verdict: GovernanceVerdictResponse) -> bool:
+    """True when enforcing a completion verdict fails the activity without
+    releasing its output (BLOCK/HALT, a patch request, failed guardrails)."""
+    guardrails = verdict.guardrails_result
+    return verdict.verdict.should_stop() or bool(
+        guardrails and not guardrails.validation_passed
     )
+
+
+def _held_payload(held: dict) -> Payload:
+    stored = held["result"]
+    return Payload(
+        metadata={
+            key: base64.b64decode(value) for key, value in stored["metadata"].items()
+        },
+        data=base64.b64decode(stored["data"]),
+    )
+
+
+def _held_value(payload: Payload) -> Any:
+    """The held result decoded, for ``activity_output`` and output redaction."""
+    try:
+        return activity.payload_converter().from_payloads([payload])[0]
+    except Exception:
+        return payload  # _serialize_value reads a Payload's JSON data
 
 
 def _find_held_completion(info) -> Optional[dict]:
@@ -383,16 +437,20 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
     async def _resume_held_completion(self, info, held: dict, session_id) -> Any:
         """Resume an output-time approval wait without re-running the body.
 
-        Re-sends the held ActivityCompleted event — Core answers a stored event
-        with its current verdict — and enforces it like any completion verdict:
-        still pending waits again, a stop verdict fails or terminates, and
-        approval releases the held result exactly as it was produced.
+        Re-sends the held ActivityCompleted event, its output re-derived from
+        the held result. Core answers a stored event with its current verdict,
+        and evaluates one it never received (the worker was lost mid-request).
+        The verdict is enforced like any completion verdict: still pending
+        waits again, a stop verdict clears the hold and fails or terminates,
+        and approval releases the held result exactly as it was stored.
         """
+        payload = _held_payload(held)
+        value = _held_value(payload)
         verdict = await self._send_activity_event(
             info,
             WorkflowEventType.ACTIVITY_COMPLETED.value,
             multi_agent_session_id=session_id,
-            **held["event"],
+            **{**held["event"], "activity_output": value},
         )
         if verdict is None:
             # Core unreachable under fail_open: a result still awaiting a
@@ -400,8 +458,28 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
             from .hitl import raise_approval_pending
 
             raise_approval_pending("Failed to check approval status, retrying...")
-        await self._enforce_verdict(verdict, info, "activity_end", held=held)
-        return _held_result(held)
+        released = self._apply_output_redaction(verdict, value)
+        redacted = released is not value
+        hold = None
+        if verdict.verdict.requires_approval():
+            hold = _hold_completion(released, held["event"]) if redacted else held
+        await self._enforce_completion(verdict, info, hold, clear_hold=True)
+        return released if redacted else RawValue(payload)
+
+    async def _enforce_completion(
+        self,
+        verdict: GovernanceVerdictResponse,
+        info,
+        hold: Optional[dict],
+        *,
+        clear_hold: bool,
+    ) -> None:
+        """Enforce a completion verdict. ``hold`` is parked on REQUIRE_APPROVAL;
+        with ``clear_hold`` a stored hold is cleared first when the verdict
+        withholds the output."""
+        if clear_hold and _withholds(verdict):
+            _clear_held_completion()
+        await self._enforce_verdict(verdict, info, "activity_end", held=hold)
 
     async def _consume_completed_halt(self, info) -> None:
         """Exception-path safety net: a completed-hook stop recorded during user
@@ -746,11 +824,22 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
             error=error,
         )
         completed_verdict = None
+        stashed = False
         if was_aborted:
             activity.logger.info(
                 "Skipping ActivityCompleted event — operation aborted by hook governance"
             )
         else:
+            from .hitl import should_skip_hitl
+
+            if not should_skip_hitl(
+                info.activity_type,
+                hitl_enabled=self._config.hitl_enabled,
+                skip_types=self._config.skip_hitl_activity_types,
+            ):
+                # Held before the request, so losing this worker mid-request
+                # never runs the body again (see _stash_held_completion).
+                stashed = _stash_held_completion(info, result, completed_event)
             completed_verdict = await self._send_activity_event(
                 info,
                 WorkflowEventType.ACTIVITY_COMPLETED.value,
@@ -760,13 +849,13 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
 
         released = self._apply_output_redaction(completed_verdict, result)
         if completed_verdict:
-            held = (
+            hold = (
                 _hold_completion(released, completed_event)
                 if completed_verdict.verdict.requires_approval()
                 else None
             )
-            await self._enforce_verdict(
-                completed_verdict, info, "activity_end", held=held
+            await self._enforce_completion(
+                completed_verdict, info, hold, clear_hold=stashed
             )
 
         return released

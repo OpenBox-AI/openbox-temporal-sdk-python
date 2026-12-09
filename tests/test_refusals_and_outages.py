@@ -327,6 +327,214 @@ async def test_workflow_event_outage_retried_then_fail_open_logged(core_factory,
     assert any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
 
 
+# ── A 401/403 is still the base's 1.4.0 auth error (published dependents) ─
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_v3_auth_refusal_is_an_openbox_auth_error_and_blocks(status, on_api_error):
+    """The base raises a 401/403 refusal that is ALSO its OpenBoxAuthError, so
+    Temporal 2.0.0 (which only catches the auth class on the v3 path) still
+    raises instead of retrying; this version turns it into a BLOCK."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
+    from openbox_core.errors import OpenBoxAuthError as CoreAuthError
+    from openbox_core.errors import classify_refusal
+
+    body = json.dumps({"code": status, "message": "no", "refusal": True,
+                       "refusal_reason": "AUTH_REJECTED"}).encode()
+    refusal = classify_refusal(status, body)
+    assert isinstance(refusal, CoreAuthError)
+    assert isinstance(refusal, CoreRefusedError)
+    assert refusal.refusal_reason == "AUTH_REJECTED"
+
+    client = GovernanceClient(api_url="https://core.test", api_key="obx_test_v3",
+                              on_api_error=on_api_error)
+    client._workload_client = MagicMock(aevaluate=AsyncMock(side_effect=refusal))
+    verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict.verdict is Verdict.BLOCK
+    assert "AUTH_REJECTED" in verdict.reason
+
+
+# ── timeout=None: httpx "no timeout" still reaches Core ───────────────────
+
+
+async def test_no_timeout_still_asks_core(core_factory):
+    core, url = core_factory(always(200, {"verdict": "block", "reason": "policy"}))
+    client = GovernanceClient(api_url=url, api_key="obx_test_none", timeout=None)
+    verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict.verdict is Verdict.BLOCK  # not a fail-open None
+    assert len(core.evaluate_requests()) == 1
+
+
+async def test_no_timeout_outage_is_retried_up_to_the_attempt_limit(core_factory):
+    core, url = core_factory(always(503, None))
+    client = GovernanceClient(api_url=url, api_key="obx_test_none", timeout=None)
+    assert await client.evaluate_event({"event_type": "ActivityStarted"}) is None
+    assert len(core.evaluate_requests()) == 3
+
+
+# ── A malformed 200 is a contract violation: BLOCK in every mode ─────────
+
+MALFORMED_200 = [
+    pytest.param({}, id="empty"),
+    pytest.param({"status": "ok"}, id="no-verdict"),
+    pytest.param({"verdict": None}, id="null"),
+    pytest.param({"verdict": "deny"}, id="unknown"),
+    pytest.param({"verdict": "BLOCKED"}, id="unknown-uppercase"),
+    pytest.param([{"verdict": "allow"}], id="not-an-object"),
+]
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize("body", MALFORMED_200)
+async def test_malformed_200_blocks_activity_events(core_factory, caplog, body, on_api_error):
+    core, url = core_factory(always(200, body))
+    client = GovernanceClient(api_url=url, api_key="obx_test_bad", on_api_error=on_api_error)
+    with caplog.at_level(logging.ERROR):
+        verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict.verdict is Verdict.BLOCK
+    assert len(core.evaluate_requests()) == 1
+    assert any("contract violation" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_malformed_200_blocks_workflow_events(core_factory, on_api_error):
+    _, url = core_factory(always(200, {"verdict": "deny"}))
+    event = {"api_url": url, "api_key": "obx_test_bad", "on_api_error": on_api_error}
+    with pytest.raises(ApplicationError) as exc_info:
+        await send_governance_event(
+            {**event, "payload": {"event_type": "WorkflowStarted", "workflow_id": "wf"}}
+        )
+    assert exc_info.value.type == "GovernanceBlock"
+    # A signal gets the BLOCK result its handler enforces.
+    result = await send_governance_event(
+        {**event, "payload": {"event_type": "SignalReceived", "workflow_id": "wf"}}
+    )
+    assert result["verdict"] == "block"
+
+
+# ── Credentials: a failure to obtain or attach them blocks, never fails open ─
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_signing_failure_raises_and_sends_nothing(core_factory, on_api_error):
+    core, url = core_factory(always(200, {"verdict": "allow"}))
+    client = GovernanceClient(api_url=url, api_key="obx_test_sign", on_api_error=on_api_error)
+    with patch(
+        "openbox.request_signing.prepare_signed_request",
+        side_effect=RuntimeError("signer unavailable"),
+    ):
+        with pytest.raises(RuntimeError, match="signer unavailable"):
+            await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert core.evaluate_requests() == []
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_signing_failure_on_a_workflow_event_raises(core_factory, on_api_error):
+    core, url = core_factory(always(200, {"verdict": "allow"}))
+    with patch(
+        "openbox.request_signing.prepare_signed_request",
+        side_effect=RuntimeError("signer unavailable"),
+    ):
+        with pytest.raises(RuntimeError, match="signer unavailable"):
+            await send_governance_event(
+                {
+                    "api_url": url,
+                    "api_key": "obx_test_sign",
+                    "payload": {"event_type": "WorkflowStarted", "workflow_id": "wf"},
+                    "on_api_error": on_api_error,
+                }
+            )
+    assert core.evaluate_requests() == []
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "OpenBox workload identity bootstrap is unavailable (ConnectError)",
+        "Keycloak workload token exchange is unavailable (ReadTimeout)",
+    ],
+)
+async def test_v3_credential_failure_raises_in_every_mode(failure, on_api_error):
+    """Workload bootstrap / token exchange unreachable or timing out: the base
+    raises OpenBoxNetworkError; this client raises too — never a fail-open
+    None, never a fail-closed HALT that hides the cause."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from openbox_core.errors import OpenBoxNetworkError as CoreNetworkError
+
+    from openbox.errors import OpenBoxNetworkError
+
+    client = GovernanceClient(api_url="https://core.test", api_key="obx_test_v3",
+                              on_api_error=on_api_error)
+    client._workload_client = MagicMock(
+        aevaluate=AsyncMock(side_effect=CoreNetworkError(failure)),
+        apoll_approval=AsyncMock(side_effect=CoreNetworkError(failure)),
+    )
+    with pytest.raises(OpenBoxNetworkError, match="unavailable"):
+        await client.evaluate_event({"event_type": "ActivityStarted"})
+    # An approval poll without credentials stays pending — never approved.
+    assert await client.poll_approval("wf", "run", "act") is None
+
+
+async def test_v3_credential_failure_blocks_a_workflow_event():
+    from unittest.mock import AsyncMock, MagicMock
+
+    from openbox_core.errors import OpenBoxNetworkError as CoreNetworkError
+
+    from openbox.activities import GovernanceActivities
+    from openbox.errors import OpenBoxNetworkError
+
+    activities = GovernanceActivities(
+        "https://core.test", "obx_test_v3", workload_private_key="unused-in-test"
+    )
+    base = MagicMock(
+        aevaluate=AsyncMock(side_effect=CoreNetworkError("token exchange timed out")),
+        aclose=AsyncMock(),
+    )
+    with patch("openbox_core.client.EvaluationClient", return_value=base):
+        with pytest.raises(OpenBoxNetworkError):
+            await activities.send_governance_event(
+                {"payload": {"event_type": "WorkflowStarted", "workflow_id": "wf"},
+                 "on_api_error": "fail_open"}
+            )
+
+
+# ── X-Request-ID: re-sends of one activity event are metered once ─────────
+
+
+async def test_activity_event_request_id_is_stable_across_calls(core_factory):
+    core, url = core_factory(always(200, {"verdict": "require_approval"}))
+    client = GovernanceClient(api_url=url, api_key="obx_test_rid")
+    event = {"workflow_id": "wf", "run_id": "run", "activity_id": "7"}
+    for _ in range(2):  # the output-approval wait re-sends the same event
+        await client.evaluate_event({**event, "event_type": "ActivityCompleted"})
+    await client.evaluate_event({**event, "event_type": "ActivityStarted"})
+    await client.evaluate_event({**event, "event_type": "ActivityStarted", "hook_trigger": True})
+
+    completed = [h["X-Request-ID"] for _, h in core.evaluate_requests("ActivityCompleted")]
+    started = [h["X-Request-ID"] for b, h in core.evaluate_requests("ActivityStarted")]
+    assert completed[0] == completed[1]
+    assert started[0] != completed[0]  # a different event is a different evaluation
+    assert started[1] != started[0]  # a hook evaluation is never deduplicated
+    idempotency = [h["Idempotency-Key"] for _, h in core.evaluate_requests("ActivityCompleted")]
+    assert idempotency[0] != idempotency[1]  # verdict replay stays per call
+
+
+async def test_outage_retries_share_the_request_id(core_factory):
+    core, url = core_factory(
+        lambda path, req, nth: (503, None, 0) if nth == 1 else (200, {"verdict": "allow"}, 0)
+    )
+    await GovernanceClient(api_url=url, api_key="obx_test_rid").evaluate_event(
+        {"event_type": "WorkflowStarted"}
+    )
+    (_, h1), (_, h2) = core.evaluate_requests()
+    assert h1["X-Request-ID"] == h2["X-Request-ID"]
+
+
 # ── End to end: a refused activity body runs 0 times ──────────────────────
 
 

@@ -14,6 +14,7 @@ level. Module-level httpx import triggers Temporal sandbox restrictions
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional
 
@@ -95,30 +96,101 @@ def refusal_verdict(response: Any) -> Optional[GovernanceVerdictResponse]:
     )
     if refusal is None:
         return None
-    logger.error("OpenBox Core refused the request — action blocked: %s", refusal.reason)
+    logger.error(
+        "OpenBox Core refused the request — action blocked: %s", refusal.reason
+    )
     return GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason=refusal.reason)
 
 
-async def post_with_outage_retry(http: Any, url: str, prepare, timeout: float) -> Any:
+# Namespace of the stable X-Request-ID of an activity lifecycle event.
+_REQUEST_ID_NAMESPACE = uuid.UUID("5f0c8a52-7d0e-4c1e-9b8e-0b6f2d0e7a11")
+
+
+def activity_request_id(payload: dict) -> Optional[str]:
+    """Stable ``X-Request-ID`` for an activity lifecycle event, else None.
+
+    Core meters an evaluation once per ``X-Request-ID`` (billing pre-flight)
+    and stores an activity event once per (workflow, run, activity, event
+    type). Deriving the id from that same key makes every re-send of one
+    event — outage retries, activity retries, the output-approval wait —
+    billed once. Hook evaluations share an activity's key but are separate
+    evaluations, so they (and workflow-level events) get one id per call.
+    """
+    if payload.get("hook_trigger"):
+        return None
+    parts = [
+        payload.get(k) for k in ("workflow_id", "run_id", "activity_id", "event_type")
+    ]
+    if not all(isinstance(part, str) and part for part in parts):
+        return None
+    return str(uuid.uuid5(_REQUEST_ID_NAMESPACE, "\x1f".join(map(str, parts))))
+
+
+def verdict_from_response(response: Any) -> GovernanceVerdictResponse:
+    """The verdict of a 200 evaluate response.
+
+    A body with no valid verdict (not a JSON object, or no ``verdict`` /
+    ``action`` in the known vocabulary) is a contract violation: logged at
+    ERROR and a BLOCK in every mode. The lenient parser would read it as
+    ALLOW, so schema drift would silently switch governance off.
+    """
+    from openbox_core.contracts.results import parse_wire_verdict
+
+    try:
+        data = response.json()
+    except Exception:
+        data = None
+    if parse_wire_verdict(data) is None:
+        reason = (
+            "Governance API returned a malformed response (no valid verdict): "
+            f"HTTP {response.status_code} {response.text[:200]!r}"
+        )
+        logger.error(
+            "OpenBox governance contract violation — action blocked: %s", reason
+        )
+        return GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason=reason)
+    return GovernanceVerdictResponse.from_dict(data)
+
+
+async def post_with_outage_retry(
+    http: Any,
+    url: str,
+    prepare,
+    timeout: Optional[float],
+    *,
+    request_id: Optional[str] = None,
+) -> Any:
     """POST with the base SDK's outage retry inside ``timeout``.
 
     ``prepare()`` returns ``(headers, body)`` and runs once per attempt —
-    nonces/jtis are single-use, so every attempt is re-signed. All attempts
-    share one Idempotency-Key, so Core replays the original verdict for an
-    event it already applied. Returns the first non-outage response; raises
-    base ``GovernanceAPIError`` once timeouts/network errors/5xx outlast the
-    attempts or the budget.
+    nonces/jtis are single-use, so every attempt is re-signed. The first
+    signing runs before the budget starts, so the first attempt gets the
+    whole timeout. All attempts share one Idempotency-Key, so Core replays
+    the original verdict for an event it already applied, and one
+    ``X-Request-ID`` (``request_id``, default one per call), so Core meters
+    it once. ``timeout=None`` means no budget: only the attempt limit bounds
+    the retries. Returns the first non-outage response; raises base
+    ``GovernanceAPIError`` once timeouts/network errors/5xx outlast the
+    attempts or the budget. Anything else (a signing failure, a bug) raises.
     """
-    import uuid
-
-    from openbox_core.client import IDEMPOTENCY_HEADER, asend_with_outage_retry
+    from openbox_core.client import (
+        IDEMPOTENCY_HEADER,
+        REQUEST_ID_HEADER,
+        asend_with_outage_retry,
+    )
 
     idempotency_key = uuid.uuid4().hex
+    first: Optional[tuple] = prepare()
 
-    async def send(attempt_timeout: float) -> Any:
-        headers, body = prepare()
+    async def send(attempt_timeout: Optional[float]) -> Any:
+        nonlocal first
+        headers, body = first or prepare()
+        first = None
         headers[IDEMPOTENCY_HEADER] = idempotency_key
-        return await http.post(url, content=body, headers=headers, timeout=attempt_timeout)
+        headers[REQUEST_ID_HEADER] = request_id or idempotency_key
+        return await http.post(
+            url, content=body, headers=headers, timeout=attempt_timeout
+        )
 
     return await asend_with_outage_retry(send, timeout)
 
@@ -146,7 +218,7 @@ class GovernanceClient:
         *,
         api_url: str,
         api_key: str,
-        timeout: float = 30.0,
+        timeout: Optional[float] = 30.0,
         on_api_error: str = "fail_open",
         agent_did: Optional[str] = None,
         signer=None,
@@ -194,17 +266,26 @@ class GovernanceClient:
         Returns:
             GovernanceVerdictResponse on success.
             GovernanceVerdictResponse(BLOCK) when Core refuses (401/402/403 or
-                ``refusal: true``) — in every mode, whatever on_api_error says.
+                ``refusal: true``), or answers 200 with no valid verdict — in
+                every mode, whatever on_api_error says.
             None on API error with fail_open policy (logged at ERROR), after
                 timeouts / network errors / 5xx were retried within the timeout.
             GovernanceVerdictResponse(HALT) on API error with fail_closed policy.
+
+        Raises:
+            Anything that is not an outage — a signing failure, an unexpected
+            exception — so the activity fails and is retried, never allowed.
         """
         # Lazy import — avoids Temporal sandbox restrictions at module level
         import httpx
 
+        request_id = activity_request_id(payload)
+
         if self._workload_client is not None:
             try:
-                result = await self._workload_client.aevaluate(payload)
+                result = await self._workload_client.aevaluate(
+                    payload, request_id=request_id
+                )
             except Exception as exc:
                 return self._handle_workload_error(exc)
             data = dict(result.raw)
@@ -246,41 +327,39 @@ class GovernanceClient:
         from openbox_core.client import status_detail
         from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
 
+        # Only an OUTAGE (timeouts / network errors / 5xx that outlasted the
+        # retries) follows on_api_error. A signing failure or any other
+        # exception propagates: the activity fails and retries, as before.
         try:
             async with httpx.AsyncClient(timeout=self._timeout) as client:
                 response = await post_with_outage_retry(
-                    client, f"{self._api_url}{evaluate_path}", prepare, self._timeout
+                    client,
+                    f"{self._api_url}{evaluate_path}",
+                    prepare,
+                    self._timeout,
+                    request_id=request_id,
                 )
         except CoreGovernanceAPIError as e:
-            # Timeouts / network errors / 5xx outlasted the retries.
             return self._handle_api_error(str(e))
-        except Exception as e:
-            error_msg = str(e) if str(e) else repr(e)
-            return self._handle_api_error(
-                f"Governance API error ({type(e).__name__}): {error_msg}"
-            )
 
         refused = refusal_verdict(response)
         if refused is not None:
             return refused
 
-        if response.status_code >= 400:
-            # 400/404/409/413/422: a request error — not retried.
+        if not 200 <= response.status_code < 300:
+            # 400/404/409/413/422 (and any 1xx/3xx): a request error — not retried.
             return self._handle_api_error(
                 f"Governance API rejected the request: {status_detail(response)}"
             )
 
-        try:
-            data = response.json()
-        except Exception as e:
-            return self._handle_api_error(f"Governance API returned unparseable body: {e}")
+        verdict = verdict_from_response(response)
         logger.info(
-            f"Governance response: verdict={data.get('verdict') or data.get('action', 'unknown')}, "
-            f"reason={data.get('reason')}"
+            f"Governance response: verdict={verdict.verdict.value}, reason={verdict.reason}"
         )
-        verdict = GovernanceVerdictResponse.from_dict(data)
         if verdict.verdict.should_stop():
-            logger.info(f"Governance blocked: {verdict.reason} (policy: {verdict.policy_id})")
+            logger.info(
+                f"Governance blocked: {verdict.reason} (policy: {verdict.policy_id})"
+            )
         if verdict.guardrails_result:
             logger.info(
                 f"Guardrails redaction: input_type={verdict.guardrails_result.input_type}"
@@ -313,11 +392,20 @@ class GovernanceClient:
                     workflow_id, run_id, activity_id
                 )
             except Exception as exc:
-                from openbox_core.errors import GovernanceRefusedError as CoreRefusedError
+                from openbox_core.errors import (
+                    GovernanceRefusedError as CoreRefusedError,
+                )
+                from openbox_core.errors import (
+                    OpenBoxNetworkError as CoreOpenBoxNetworkError,
+                )
 
                 if isinstance(exc, CoreRefusedError):
                     # A refusal is never "still pending": reject the approval now.
                     return {"verdict": Verdict.BLOCK.value, "reason": exc.reason}
+                if isinstance(exc, CoreOpenBoxNetworkError):
+                    # No credentials to ask with: still pending, never approved.
+                    logger.warning(f"Failed to poll approval status: {exc}")
+                    return None
                 self._handle_workload_error(exc)
                 return None
             return dict(result.raw) if result is not None else None
@@ -363,7 +451,9 @@ class GovernanceClient:
             return {"verdict": refused.verdict.value, "reason": refused.reason}
 
         if response.status_code != 200:
-            logger.warning(f"Failed to get approval status: HTTP {response.status_code}")
+            logger.warning(
+                f"Failed to get approval status: HTTP {response.status_code}"
+            )
             return None
         try:
             data = response.json()
@@ -383,15 +473,24 @@ class GovernanceClient:
     def _handle_workload_error(
         self, exc: Exception
     ) -> Optional[GovernanceVerdictResponse]:
-        """Translate base-SDK v3 errors into this package's public errors."""
+        """Translate base-SDK v3 errors into this package's public errors.
+
+        Only an evaluate OUTAGE (base ``GovernanceAPIError``, raised under
+        fail_closed) follows on_api_error. A failure to obtain or attach
+        credentials — workload bootstrap or token exchange unreachable or
+        timing out (base ``OpenBoxNetworkError``), a key or signing error —
+        raises in every mode: the activity fails and retries, never allowed.
+        """
 
         from openbox_core.errors import GovernanceAPIError as CoreGovernanceAPIError
-        from openbox_core.errors import GovernanceRefusedError as CoreGovernanceRefusedError
+        from openbox_core.errors import (
+            GovernanceRefusedError as CoreGovernanceRefusedError,
+        )
         from openbox_core.errors import OpenBoxAuthError as CoreOpenBoxAuthError
         from openbox_core.errors import OpenBoxNetworkError as CoreOpenBoxNetworkError
         from openbox_core.errors import OpenBoxSigningError as CoreOpenBoxSigningError
 
-        from .errors import OpenBoxAuthError, OpenBoxSigningError
+        from .errors import OpenBoxAuthError, OpenBoxNetworkError, OpenBoxSigningError
 
         if isinstance(exc, CoreGovernanceRefusedError):
             # Already logged at ERROR by the base client; blocks in every mode.
@@ -402,7 +501,10 @@ class GovernanceClient:
             ) from exc
         if isinstance(exc, CoreOpenBoxAuthError):
             raise OpenBoxAuthError(str(exc)) from exc
-        if isinstance(exc, (CoreGovernanceAPIError, CoreOpenBoxNetworkError)):
+        if isinstance(exc, CoreOpenBoxNetworkError):
+            logger.error("OpenBox credentials unavailable — action blocked: %s", exc)
+            raise OpenBoxNetworkError(str(exc)) from exc
+        if isinstance(exc, CoreGovernanceAPIError):
             return self._handle_api_error(str(exc))
         raise exc
 
@@ -410,7 +512,8 @@ class GovernanceClient:
         """Apply on_api_error policy. Returns None (fail_open) or HALT (fail_closed)."""
         if self._on_api_error == "fail_closed":
             logger.error(
-                "OpenBox governance unavailable — action blocked (fail_closed): %s", error_msg
+                "OpenBox governance unavailable — action blocked (fail_closed): %s",
+                error_msg,
             )
             return GovernanceVerdictResponse(verdict=Verdict.HALT, reason=error_msg)
         log_fail_open(error_msg)
