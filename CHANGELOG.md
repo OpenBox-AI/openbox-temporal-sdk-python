@@ -4,6 +4,23 @@ All notable changes to OpenBox SDK for Temporal Workflows.
 
 ## [Unreleased]
 
+### Fixed
+
+- An approval required on `ActivityCompleted` no longer re-runs the activity. The finished activity's result is held across Temporal retry attempts (in its heartbeat details, so any worker can resume) and released unchanged once approved; a rejected or expired approval withholds it. Previously the retry ran the activity body again for every attempt while the approval was pending, so a side-effecting tool such as `CreateInvoice` executed more than once for one approved call.
+- Where the result cannot be held across retries (a local activity, or a held record over Temporal's default 2 MiB payload limit), an approval required on `ActivityCompleted` now fails the activity without retrying (`GovernanceBlock`) and withholds the result, instead of re-running the activity body.
+- The held result is written **before** the `ActivityCompleted` evaluate is sent, so a worker lost while that request is in flight (a rolling deploy, a crash) no longer re-runs the activity and releases a second, unseen output under the first approval: the retry resumes from the hold. Once Core answers, the hold carries the released (redacted) result, stored once. A rejected, expired or blocked output overwrites the hold with an empty marker before the activity fails. Until it is released the held result is readable by Temporal namespace readers unless a payload codec encrypts it (see README, "Approval on an activity's output").
+- Re-sends of one activity event (outage retries, activity retries, the output-approval wait) carry one stable `X-Request-ID`, so Core meters the evaluation once.
+- **A Core refusal always blocks (PROD-926).** HTTP 401, 402 or 403, or any response body with `refusal: true`, on activity, workflow or signal events now produces a BLOCK: the activity fails as a non-retryable `GovernanceBlock` whose message carries Core's `message`, `refusal_reason`, status and `upgrade_url`, whatever `governance_policy`/`on_api_error` says. Previously a 402 (evaluation cap reached, invalid licence) and a v1 401/403 went down the `on_api_error` path and, under the default `fail_open`, the activity ran ungoverned. A refusal is never retried. An approval poll that is refused rejects the approval (`ApprovalRejected`) instead of waiting as pending.
+- **Outages are retried before `on_api_error` applies (PROD-293).** A timeout, network error or 5xx is retried up to 3 attempts with backoff inside the existing `governance_timeout`, using the base SDK's shared retry. The first attempt gets the whole timeout, so a slow but healthy Core answers as before; retries only use what is left, so they follow fast failures (connection refused/reset, 5xx) and add nothing after a slow timeout. Each attempt is re-signed and all attempts share one `Idempotency-Key`. Other 4xx (400/404/409/413/422) are not retried and keep following `on_api_error`.
+- **A fail-open is never silent (PROD-293).** Every fail-open is logged at ERROR: `OpenBox governance unavailable — action allowed without policy evaluation (fail_open): <status or error class>: <Core message>`.
+- **A malformed 200 blocks.** A 200 evaluate body that is not a JSON object, or has no verdict in the known vocabulary, is logged at ERROR and treated as `BLOCK` under every policy. It used to read as ALLOW.
+- **Only an outage follows `on_api_error`.** A signing failure, a failure to obtain a workload token or bootstrap metadata (unreachable, rejected or timing out), or any other unexpected exception while sending an activity or workflow event now raises, so the activity fails and is retried. Previously these were caught and, under the default `fail_open`, the event was allowed. `governance_timeout=None` works again on the activity-event client.
+
+### Changed
+
+- Raise the base SDK dependency to `openbox-sdk-python>=1.4.1` (refusal classification and the shared outage retry). The floor must follow the base release that ships these changes; its version is not decided yet.
+- An Okta (v2) 401/403 on evaluate or approval polling now blocks as a refusal (`GovernanceBlock` / `ApprovalRejected`) instead of raising `OpenBoxAuthError` / `OpenBoxSigningError`, which Temporal retried as an ordinary activity failure. The signing reason code's guidance stays in the message.
+
 ## [2.0.0] - 2026-09-21
 
 ### Added

@@ -1093,6 +1093,65 @@ class TestActivityInterceptor:
         assert details["event_type"] == "ActivityStarted"
 
     @pytest.mark.asyncio
+    async def test_held_output_is_not_released_when_core_is_unreachable(
+        self, state, mock_activity_info
+    ):
+        """A result waiting on an output-time approval stays held when Core
+        cannot answer (fail_open returns no verdict): the attempt waits again,
+        the body does not run and no result is returned."""
+        from openbox.activity_interceptor import _HELD_COMPLETION_KEY
+
+        # The output is held once, as the encoded result; the re-sent
+        # activity_output is decoded from it.
+        held = {
+            "result": {"metadata": {}, "data": ""},
+            "event": {"status": "completed"},
+        }
+        mock_activity_info.heartbeat_details = [{_HELD_COMPLETION_KEY: held}]
+        config = GovernanceConfig(hitl_enabled=True)
+        client = make_verdict_client()
+        client.evaluate_event = AsyncMock(return_value=None)
+        interceptor = make_interceptor(state, config, client=client)
+
+        ctx, mock_activity = patched_activity(mock_activity_info)
+        mock_activity.payload_converter.return_value.from_payloads.return_value = [
+            {"id": "inv-1"}
+        ]
+        try:
+            from temporalio.exceptions import ApplicationError
+
+            with pytest.raises(ApplicationError) as exc_info:
+                await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        assert exc_info.value.type == "ApprovalPending"
+        assert exc_info.value.non_retryable is False
+        interceptor.next.execute_activity.assert_not_called()
+        resent = client.evaluate_event.call_args.args[0]
+        assert resent["event_type"] == "ActivityCompleted"
+        assert resent["activity_output"] == {"id": "inv-1"}
+
+    @pytest.mark.asyncio
+    async def test_unrelated_heartbeat_details_do_not_skip_the_activity(
+        self, state, mock_activity_info
+    ):
+        """An activity's own heartbeat checkpoint is not mistaken for a held
+        result: the attempt runs normally."""
+        mock_activity_info.heartbeat_details = [{"progress": 3}, "checkpoint"]
+        client = make_verdict_client()
+        interceptor = make_interceptor(state, client=client)
+
+        ctx, _ = patched_activity(mock_activity_info)
+        try:
+            result = await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        assert result == "result"
+        interceptor.next.execute_activity.assert_called_once()
+
+    @pytest.mark.asyncio
     async def test_send_activity_event_correct_payload(self, state, mock_activity_info):
         """_send_activity_event builds the correct payload and posts it via the
         real GovernanceClient (signed transport -> content= bytes)."""
@@ -1244,11 +1303,14 @@ class TestActivityInterceptor:
         assert "Governance API error" in result.reason
 
     @pytest.mark.asyncio
-    async def test_send_activity_event_handles_exception_fail_open(
-        self, state, mock_activity_info
+    @pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+    async def test_send_activity_event_unexpected_exception_propagates(
+        self, state, mock_activity_info, on_api_error
     ):
-        """Test that exceptions are handled with fail_open policy."""
-        config = GovernanceConfig(on_api_error="fail_open")
+        """Only an outage (timeout, network error, 5xx) follows on_api_error.
+        Any other exception propagates in every mode — the activity fails and
+        is retried, never allowed (no fail-open on an unexpected error)."""
+        config = GovernanceConfig(on_api_error=on_api_error)
         interceptor = _ActivityInterceptor(
             next_interceptor=AsyncMock(),
             api_url="http://localhost:8086",
@@ -1265,47 +1327,13 @@ class TestActivityInterceptor:
         ctx, _ = patched_activity(mock_activity_info)
         try:
             with patch.dict(sys.modules, {"httpx": mock_httpx}):
-                result = await interceptor._send_activity_event(
-                    mock_activity_info,
-                    "ActivityStarted",
-                )
+                with pytest.raises(Exception, match="Connection error"):
+                    await interceptor._send_activity_event(
+                        mock_activity_info,
+                        "ActivityStarted",
+                    )
         finally:
             ctx.stop()
-
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_send_activity_event_handles_exception_fail_closed(
-        self, state, mock_activity_info
-    ):
-        """Test that exceptions return HALT with fail_closed policy."""
-        config = GovernanceConfig(on_api_error="fail_closed")
-        interceptor = _ActivityInterceptor(
-            next_interceptor=AsyncMock(),
-            api_url="http://localhost:8086",
-            api_key="obx_test_key123",
-            state=state,
-            config=config,
-        )
-
-        mock_httpx = MagicMock()
-        mock_client = MagicMock()
-        mock_client.__aenter__ = AsyncMock(side_effect=Exception("Connection error"))
-        mock_httpx.AsyncClient.return_value = mock_client
-
-        ctx, _ = patched_activity(mock_activity_info)
-        try:
-            with patch.dict(sys.modules, {"httpx": mock_httpx}):
-                result = await interceptor._send_activity_event(
-                    mock_activity_info,
-                    "ActivityStarted",
-                )
-        finally:
-            ctx.stop()
-
-        assert isinstance(result, GovernanceVerdictResponse)
-        assert result.verdict == Verdict.HALT
-        assert "Connection error" in result.reason
 
     @pytest.mark.asyncio
     async def test_poll_approval_status_returns_status(self, state, governance_config):
@@ -2216,3 +2244,147 @@ class TestCompletedHookPatchPriority:
 
         terminate.assert_awaited_once_with(self._WF, "kill switch")
         assert state.take_completed_stop(self._WF, self._RUN, self._ACT) is None
+
+
+class TestHeldCompletionLifecycle:
+    """The held result: stored once, before Core is asked; parked redacted on
+    REQUIRE_APPROVAL; cleared before the activity fails on a withheld output."""
+
+    HOLD_KEY = "openbox_held_completion"
+
+    @staticmethod
+    def _activity(mock_activity_info):
+        from temporalio.converter import DataConverter
+
+        mock_activity_info.is_local = False
+        mock_activity_info.heartbeat_details = []
+        ctx, mock_activity = patched_activity(mock_activity_info)
+        mock_activity.payload_converter.return_value = (
+            DataConverter.default.payload_converter
+        )
+        return ctx, mock_activity
+
+    def _heartbeats(self, mock_activity):
+        return [c.args[0] for c in mock_activity.heartbeat.call_args_list]
+
+    async def _complete(self, state, mock_activity_info, verdict, result=None):
+        result = result or {"id": "inv-1", "ssn": "123-45-6789"}
+        client = make_verdict_client()
+        client.evaluate_event = AsyncMock(
+            side_effect=[GovernanceVerdictResponse(verdict=Verdict.ALLOW), verdict]
+        )
+        interceptor = make_interceptor(
+            state,
+            GovernanceConfig(hitl_enabled=True),
+            client=client,
+            next_result=result,
+        )
+        ctx, mock_activity = self._activity(mock_activity_info)
+        outcome = None
+        try:
+            outcome = await interceptor.execute_activity(make_input([]))
+        except Exception as exc:
+            outcome = exc
+        finally:
+            ctx.stop()
+        return outcome, self._heartbeats(mock_activity), client
+
+    @pytest.mark.asyncio
+    async def test_result_is_held_before_core_is_asked(self, state, mock_activity_info):
+        outcome, beats, client = await self._complete(
+            state, mock_activity_info, GovernanceVerdictResponse(verdict=Verdict.ALLOW)
+        )
+        assert outcome == {"id": "inv-1", "ssn": "123-45-6789"}
+        (stash,) = beats  # one hold, written before the ActivityCompleted send
+        held = stash[self.HOLD_KEY]
+        assert "activity_output" not in held["event"]  # the output is stored once
+        sent = client.evaluate_event.call_args_list[1].args[0]
+        assert sent["activity_output"] == {"id": "inv-1", "ssn": "123-45-6789"}
+
+    @pytest.mark.asyncio
+    async def test_require_approval_parks_the_redacted_result(
+        self, state, mock_activity_info
+    ):
+        from openbox.types import GuardrailsCheckResult as GuardrailsResult
+
+        verdict = GovernanceVerdictResponse(
+            verdict=Verdict.REQUIRE_APPROVAL,
+            guardrails_result=GuardrailsResult(
+                input_type="activity_output",
+                redacted_input={"id": "inv-1", "ssn": "[REDACTED]"},
+                validation_passed=True,
+            ),
+        )
+        outcome, beats, _ = await self._complete(state, mock_activity_info, verdict)
+        assert getattr(outcome, "type", None) == "ApprovalPending"
+        parked = base64.b64decode(beats[-1][self.HOLD_KEY]["result"]["data"])
+        assert b"[REDACTED]" in parked
+        assert b"123-45-6789" not in parked
+        assert "123-45-6789" not in str(beats[-1])  # nowhere in the parked record
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop", [Verdict.BLOCK, Verdict.HALT])
+    async def test_withheld_output_clears_the_hold(
+        self, state, mock_activity_info, stop
+    ):
+        with patch(
+            "openbox.activity_interceptor._terminate_workflow_for_halt", new=AsyncMock()
+        ):
+            outcome, beats, _ = await self._complete(
+                state, mock_activity_info, GovernanceVerdictResponse(verdict=stop)
+            )
+        assert isinstance(outcome, Exception) or stop is Verdict.HALT
+        assert beats[-1] == {self.HOLD_KEY: None}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("stop", [Verdict.BLOCK, Verdict.HALT])
+    async def test_rejected_resume_clears_the_hold_before_failing(
+        self, state, mock_activity_info, stop
+    ):
+        """A rejected or expired output approval (Core replays BLOCK/HALT) is
+        cleared from the heartbeat details BEFORE the activity fails or the
+        workflow is terminated, so the withheld output does not linger."""
+        from temporalio.converter import DataConverter
+
+        payload = DataConverter.default.payload_converter.to_payloads(
+            [{"id": "inv-1", "ssn": "[REDACTED]"}]
+        )[0]
+        held = {
+            "result": {
+                "metadata": {
+                    k: base64.b64encode(v).decode() for k, v in payload.metadata.items()
+                },
+                "data": base64.b64encode(payload.data).decode(),
+            },
+            "event": {"status": "completed"},
+        }
+        client = make_verdict_client(GovernanceVerdictResponse(verdict=stop))
+        interceptor = make_interceptor(
+            state, GovernanceConfig(hitl_enabled=True), client=client
+        )
+        ctx, mock_activity = self._activity(mock_activity_info)
+        mock_activity_info.heartbeat_details = [{self.HOLD_KEY: held}]
+        cleared_before = []
+
+        async def terminate(*_args):
+            cleared_before.append(self._heartbeats(mock_activity)[-1:])
+
+        try:
+            with patch(
+                "openbox.activity_interceptor._terminate_workflow_for_halt",
+                new=AsyncMock(side_effect=terminate),
+            ):
+                if stop is Verdict.BLOCK:
+                    from temporalio.exceptions import ApplicationError
+
+                    with pytest.raises(ApplicationError):
+                        await interceptor.execute_activity(make_input([]))
+                else:
+                    await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        interceptor.next.execute_activity.assert_not_called()
+        assert self._heartbeats(mock_activity) == [{self.HOLD_KEY: None}]
+        if stop is Verdict.HALT:
+            assert cleared_before == [[{self.HOLD_KEY: None}]]

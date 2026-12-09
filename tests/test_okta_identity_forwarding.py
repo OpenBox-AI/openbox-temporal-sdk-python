@@ -8,8 +8,9 @@ Proves the adoption contract for this wrapper:
   re-derives the algorithm allowlist.
 - ``GovernanceClient``/``GovernanceActivities`` route Okta-configured calls to
   the v2 endpoints with an RS256 assertion header, never a v1 DID header.
-- 401/403 in Okta mode fails closed unconditionally (proposal §13.6),
-  translated into THIS package's own ``OpenBoxAuthError``/``OpenBoxSigningError``.
+- 401/403 in Okta mode is a Core refusal: it blocks unconditionally (a BLOCK
+  verdict, never a fallback ALLOW or "still pending"), keeping the signing
+  reason code's guidance in the reason.
 - DID / unsigned mode is completely unaffected by the new okta_identity wiring.
 
 No test here builds a JWT/RSA signature itself — every assertion is produced
@@ -36,7 +37,8 @@ from openbox.config import (
     resolve_signing_defaults,
 )
 from openbox.core_adapter import create_core_runtime
-from openbox.errors import OpenBoxAuthError, OpenBoxConfigError, OpenBoxSigningError
+from openbox.errors import OpenBoxConfigError
+from openbox.types import Verdict
 from openbox.governance_state import TemporalGovernanceState
 from openbox.request_signing import (
     HEADER_ASSERTION,
@@ -404,8 +406,9 @@ async def test_governance_client_poll_approval_routes_to_v2_with_okta():
 
 
 @pytest.mark.asyncio
-async def test_governance_client_evaluate_401_raises_in_okta_mode():
-    """401 fails closed unconditionally (proposal §13.6) — never fallback ALLOW."""
+async def test_governance_client_evaluate_401_blocks_in_okta_mode():
+    """401 is a Core refusal: BLOCK whatever on_api_error says — never fallback
+    ALLOW — and the signing reason code keeps its actionable guidance."""
     identity = _okta_identity()
     client = GovernanceClient(
         api_url=API_URL,
@@ -423,12 +426,16 @@ async def test_governance_client_evaluate_401_raises_in_okta_mode():
     mock_async_client.__aexit__ = AsyncMock(return_value=None)
 
     with patch("httpx.AsyncClient", return_value=mock_async_client):
-        with pytest.raises((OpenBoxAuthError, OpenBoxSigningError)):
-            await client.evaluate_event({"event_type": "WorkflowStarted"})
+        verdict = await client.evaluate_event({"event_type": "WorkflowStarted"})
+
+    assert verdict.verdict is Verdict.BLOCK
+    assert "HTTP 401" in verdict.reason
+    assert "assertion_signature_invalid" in verdict.reason
+    assert mock_async_client.post.await_count == 1  # a refusal is never retried
 
 
 @pytest.mark.asyncio
-async def test_governance_client_poll_approval_401_raises_never_none():
+async def test_governance_client_poll_approval_401_blocks_never_none():
     """401 during approval polling must never be read as 'still pending'."""
     identity = _okta_identity()
     client = GovernanceClient(api_url=API_URL, api_key=API_KEY, okta_identity=identity)
@@ -440,8 +447,11 @@ async def test_governance_client_poll_approval_401_raises_never_none():
     mock_async_client.__aexit__ = AsyncMock(return_value=None)
 
     with patch("httpx.AsyncClient", return_value=mock_async_client):
-        with pytest.raises(OpenBoxAuthError):
-            await client.poll_approval("wf-1", "run-1", "act-1")
+        decision = await client.poll_approval("wf-1", "run-1", "act-1")
+
+    assert decision is not None
+    assert decision["verdict"] == "block"
+    assert "HTTP 401" in decision["reason"]
 
 
 @pytest.mark.asyncio
