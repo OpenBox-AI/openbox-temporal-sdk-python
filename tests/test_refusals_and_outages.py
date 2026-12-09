@@ -384,6 +384,11 @@ MALFORMED_200 = [
     pytest.param({"verdict": "deny"}, id="unknown"),
     pytest.param({"verdict": "BLOCKED"}, id="unknown-uppercase"),
     pytest.param([{"verdict": "allow"}], id="not-an-object"),
+    pytest.param({"verdict": " block "}, id="padded-block"),
+    pytest.param({"verdict": "Block "}, id="mixed-case-padded"),
+    pytest.param({"verdict": " halt"}, id="leading-space-halt"),
+    pytest.param({"verdict": None, "action": "continue"}, id="null-verdict-with-action"),
+    pytest.param({"verdict": "__proto__"}, id="proto"),
 ]
 
 

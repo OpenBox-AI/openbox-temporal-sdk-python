@@ -129,8 +129,9 @@ def activity_request_id(payload: dict) -> Optional[str]:
 def verdict_from_response(response: Any) -> GovernanceVerdictResponse:
     """The verdict of a 200 evaluate response.
 
-    A body with no valid verdict (not a JSON object, or no ``verdict`` /
-    ``action`` in the known vocabulary) is a contract violation: logged at
+    The base ``parse_wire_verdict`` is the one source of truth: exact values
+    only (no trimming, case folding or null), ``action`` only when the body
+    has no ``verdict`` key. Anything else is a contract violation: logged at
     ERROR and a BLOCK in every mode. The lenient parser would read it as
     ALLOW, so schema drift would silently switch governance off.
     """
@@ -140,7 +141,8 @@ def verdict_from_response(response: Any) -> GovernanceVerdictResponse:
         data = response.json()
     except Exception:
         data = None
-    if parse_wire_verdict(data) is None:
+    verdict = parse_wire_verdict(data)
+    if verdict is None:
         reason = (
             "Governance API returned a malformed response (no valid verdict): "
             f"HTTP {response.status_code} {response.text[:200]!r}"
@@ -149,7 +151,10 @@ def verdict_from_response(response: Any) -> GovernanceVerdictResponse:
             "OpenBox governance contract violation — action blocked: %s", reason
         )
         return GovernanceVerdictResponse(verdict=Verdict.BLOCK, reason=reason)
-    return GovernanceVerdictResponse.from_dict(data)
+    parsed = GovernanceVerdictResponse.from_dict(data)
+    # The strict parser's verdict is the one enforced; from_dict fills the rest.
+    parsed.verdict = verdict
+    return parsed
 
 
 async def post_with_outage_retry(
