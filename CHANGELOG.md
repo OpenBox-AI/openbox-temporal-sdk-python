@@ -18,7 +18,7 @@ All notable changes to OpenBox SDK for Temporal Workflows.
 
 ### Changed
 
-- Raise the base SDK dependency to `openbox-sdk-python>=1.4.1` (refusal classification and the shared outage retry). The floor must follow the base release that ships these changes; its version is not decided yet.
+- Raise the base SDK dependency to `openbox-sdk-python>=1.5.0`, the base release with refusal classification and the shared outage retry.
 - An Okta (v2) 401/403 on evaluate or approval polling now blocks as a refusal (`GovernanceBlock` / `ApprovalRejected`) instead of raising `OpenBoxAuthError` / `OpenBoxSigningError`, which Temporal retried as an ordinary activity failure. The signing reason code's guidance stays in the message.
 
 ## [2.0.0] - 2026-09-21
