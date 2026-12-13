@@ -178,6 +178,7 @@ async def post_with_outage_retry(
     ``GovernanceAPIError`` once timeouts/network errors/5xx outlast the
     attempts or the budget. Anything else (a signing failure, a bug) raises.
     """
+    import httpx
     from openbox_core.client import (
         IDEMPOTENCY_HEADER,
         REQUEST_ID_HEADER,
@@ -193,9 +194,23 @@ async def post_with_outage_retry(
         first = None
         headers[IDEMPOTENCY_HEADER] = idempotency_key
         headers[REQUEST_ID_HEADER] = request_id or idempotency_key
-        return await http.post(
-            url, content=body, headers=headers, timeout=attempt_timeout
-        )
+        try:
+            return await http.post(
+                url, content=body, headers=headers, timeout=attempt_timeout
+            )
+        except httpx.DecodingError as error:
+            # A body that cannot be decoded (say a gzip header over bytes that
+            # are not gzip, from a broken proxy) is never a verdict. Left to
+            # the retry helper it reads as "unreachable" and fails open.
+            # ponytail: http.post discards the response on a decoding error,
+            # so the status is unknown and every undecodable answer becomes a
+            # malformed 2xx (BLOCK in every mode) — a 5xx or 4xx with an
+            # undecodable body blocks instead of following on_api_error. The
+            # base reads the status first (stream=True); switching to that
+            # here means rewriting every test that mocks AsyncClient.post.
+            return httpx.Response(
+                200, content=f"<undecodable response body: {error}>".encode()
+            )
 
     return await asend_with_outage_retry(send, timeout)
 

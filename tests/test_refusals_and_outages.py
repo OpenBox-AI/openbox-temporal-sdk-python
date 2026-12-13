@@ -63,6 +63,11 @@ REFUSALS = [
 ]
 
 
+# A 200 whose body claims gzip but is plain JSON (a broken proxy/CDN): it
+# cannot be decoded. The JSON underneath says allow.
+UNDECODABLE = object()
+
+
 class ScriptedCore:
     """Local fake Core. ``script(body, nth)`` → (status, body | None, delay_s)."""
 
@@ -93,10 +98,15 @@ class ScriptedCore:
                 self._respond(status, payload)
 
             def _respond(self, code, payload):
+                undecodable = payload is UNDECODABLE
+                if undecodable:
+                    payload = {"verdict": "allow"}
                 data = b"" if payload is None else json.dumps(payload).encode()
                 try:
                     self.send_response(code)
                     self.send_header("Content-Type", "application/json")
+                    if undecodable:
+                        self.send_header("Content-Encoding", "gzip")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -418,6 +428,31 @@ async def test_malformed_200_blocks_workflow_events(core_factory, on_api_error):
         {**event, "payload": {"event_type": "SignalReceived", "workflow_id": "wf"}}
     )
     assert result["verdict"] == "block"
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_undecodable_200_blocks_activity_events(core_factory, caplog, on_api_error):
+    core, url = core_factory(always(200, UNDECODABLE))
+    client = GovernanceClient(api_url=url, api_key="obx_test_bad", on_api_error=on_api_error)
+    with caplog.at_level(logging.ERROR):
+        verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict.verdict is Verdict.BLOCK
+    assert verdict.fallback_used is False
+    assert len(core.evaluate_requests()) == 1  # not retried as an outage
+    assert any("contract violation" in r.getMessage() for r in caplog.records)
+    assert not any(FAIL_OPEN_LOG in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("on_api_error", ["fail_open", "fail_closed"])
+async def test_undecodable_200_blocks_workflow_events(core_factory, on_api_error):
+    core, url = core_factory(always(200, UNDECODABLE))
+    event = {"api_url": url, "api_key": "obx_test_bad", "on_api_error": on_api_error}
+    with pytest.raises(ApplicationError) as exc_info:
+        await send_governance_event(
+            {**event, "payload": {"event_type": "WorkflowStarted", "workflow_id": "wf"}}
+        )
+    assert exc_info.value.type == "GovernanceBlock"
+    assert len(core.evaluate_requests()) == 1
 
 
 # ── Credentials: a failure to obtain or attach them blocks, never fails open ─
