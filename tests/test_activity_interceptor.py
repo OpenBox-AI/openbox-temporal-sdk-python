@@ -1025,6 +1025,33 @@ class TestActivityInterceptor:
         assert "Request denied by admin" in str(exc_info.value)
 
     @pytest.mark.asyncio
+    async def test_approval_allowed_but_polled_after_expiry_runs(
+        self, state, mock_activity_info
+    ):
+        """An allow polled after approval_expiration_time is still approved:
+        the activity runs and the pending marker clears."""
+        state.mark_pending_approval(
+            "test-workflow-id", "test-run-id", "test-activity-id"
+        )
+
+        config = GovernanceConfig(hitl_enabled=True, send_activity_start_event=False)
+        client = make_verdict_client(
+            approval_response={"verdict": "allow", "expired": True}
+        )
+        interceptor = make_interceptor(state, config, client=client)
+
+        ctx, _ = patched_activity(mock_activity_info)
+        try:
+            result = await interceptor.execute_activity(make_input([]))
+        finally:
+            ctx.stop()
+
+        assert result == "result"
+        assert not state.has_pending_approval(
+            "test-workflow-id", "test-run-id", "test-activity-id"
+        )
+
+    @pytest.mark.asyncio
     async def test_approval_expired_raises_non_retryable(
         self, state, mock_activity_info
     ):

@@ -64,7 +64,8 @@ def handle_approval_response(
         ApplicationError(type="ApprovalPending", non_retryable=False):
             Response is None (poll failed) or verdict is still pending.
         ApplicationError(type="ApprovalExpired", non_retryable=True):
-            Approval window has expired.
+            Approval window has expired and the decision is not an allow (an
+            allow that arrives after the window is still approved).
         ApplicationError(type="GovernancePatch", non_retryable=True):
             A non-expired exact BLOCK verdict carries a valid patch — the
             workflow interceptor catches this and restarts with the
@@ -74,6 +75,15 @@ def handle_approval_response(
     """
     if response is None:
         raise_approval_pending("Failed to check approval status, retrying...")
+
+    from openbox_core.contracts.results import ApprovalResult
+
+    approval = ApprovalResult.from_dict(response)
+
+    # An allow wins over expiry: the approver decided in time, and the clock
+    # check (``check_expiration``) only means the poll came late.
+    if approval.allow_shaped:
+        return True
 
     if response.get("expired"):
         from temporalio.exceptions import ApplicationError
@@ -85,15 +95,9 @@ def handle_approval_response(
             non_retryable=True,
         )
 
-    from openbox_core.contracts.results import ApprovalResult
-
-    from .types import Verdict
-
-    approval = ApprovalResult.from_dict(response)
-
     # A non-expired exact BLOCK with a valid patch requests a workflow
-    # restart instead of a plain rejection — checked before the ALLOW/stop
-    # branches below so a patch request is never first turned into
+    # restart instead of a plain rejection — checked before the stop
+    # branch below so a patch request is never first turned into
     # ApprovalRejected. Expiry above still takes precedence. Approvals gate a
     # specific activity, so ActivityStarted is the origin tag (metadata only).
     from .patch import patch_request
@@ -115,9 +119,6 @@ def handle_approval_response(
 
     if verdict is None:
         raise_approval_pending(f"Awaiting approval for activity {activity_type}")
-
-    if verdict == Verdict.ALLOW:
-        return True
 
     if verdict.should_stop():
         reason = response.get("reason", "Activity rejected")

@@ -55,9 +55,24 @@ class TestUnchangedSemantics:
             call(None)
         assert exc_info.value.type == "ApprovalPending"
 
-    def test_expired_still_checked_before_verdict(self):
+    def test_allow_that_arrives_expired_is_approved(self):
+        # The approver decided in time; the clock-set flag only means the poll
+        # came late (PROD-1246, same rule as the base SDK).
+        assert call({"expired": True, "verdict": "allow"}) is True
+        assert call({"expired": True, "action": "allow"}) is True
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            {"expired": True},
+            {"expired": True, "verdict": "require_approval"},
+            {"expired": True, "verdict": "block"},
+            {"expired": True, "verdict": "allow", "action": "block"},
+        ],
+    )
+    def test_expired_without_an_allow_is_expired(self, response):
         with pytest.raises(ApplicationError) as exc_info:
-            call({"expired": True, "verdict": "allow"})
+            call(response)
         assert exc_info.value.type == "ApprovalExpired"
         assert exc_info.value.non_retryable is True
 
