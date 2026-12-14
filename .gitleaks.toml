@@ -1,0 +1,4 @@
+# pr-security.yml points GITLEAKS_CONFIG at this file; gitleaks exits fatally
+# when that path is missing. Default ruleset only, no allowlist.
+[extend]
+useDefault = true
