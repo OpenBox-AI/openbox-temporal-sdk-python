@@ -188,6 +188,18 @@ OpenBox Core returns a verdict indicating what action the SDK should take.
 - `"stop"` → `HALT`
 - `"require-approval"` → `REQUIRE_APPROVAL`
 
+A 200 response with no valid verdict (not a JSON object, or a `verdict` outside the vocabulary above) is a contract violation: it is logged at ERROR and treated as `BLOCK` under every `governance_policy`.
+
+### Approval on an activity's output
+
+When Core asks for approval on `ActivityCompleted`, the activity body has already run. The SDK holds its result in the activity's **heartbeat details**, which the Temporal server keeps across retry attempts, so whichever worker runs the next attempt waits for the decision and releases that result. The body is not run again.
+
+- **When the result is held.** It is written once, before the `ActivityCompleted` evaluate is sent, for every activity HITL applies to. So if the worker is lost while that request is in flight (a deploy, a crash), the retry resumes from the hold instead of running the tool a second time. Once Core answers, the hold is replaced with the released result, after output redaction, or dropped when the activity completes. It costs one extra heartbeat per such activity.
+- **Who can read it.** Until it is released, the held result is visible to anyone with read access to the Temporal namespace (the Web UI's pending activities, `DescribeWorkflowExecution`). If the activity times out while it is held, the result is also written into workflow history as the timeout's last heartbeat details. During the `ActivityCompleted` round trip this is the raw output; while an approval is pending it is the redacted output. **To keep it confidential, configure a payload codec (encryption) on the Temporal client and worker.** A codec applies to heartbeat details as well as to activity inputs and results, so the held result is then stored encrypted.
+- **Rejected or expired approval.** The output is withheld and the activity fails, or the workflow is terminated for a HALT. The hold is overwritten with an empty marker first. When the workflow is terminated straight away, that overwrite is best effort.
+- **Where it cannot be held** (a local activity, or a held record over Temporal's default 2 MiB payload limit, which allows a result of about 1.5 MiB), an approval required on `ActivityCompleted` fails the activity without retrying (`GovernanceBlock`) and withholds the result.
+- **Metering.** Every re-send of the held event, and every outage retry, carries the same `X-Request-ID`. Core meters the evaluation under that id once. Paid plans deduplicate it for 24 hours and the free cap for 60 seconds, so a longer wait can still be counted again.
+
 ---
 
 ## Event Types
@@ -280,6 +292,15 @@ Configure error policy via the `governance_policy` parameter (`"fail_open"` / `"
 |--------|----------|
 | `fail_open` (default) | If governance API fails, allow workflow to continue |
 | `fail_closed` | If governance API fails, terminate workflow |
+
+The policy applies only to an **outage**: a timeout, network error or 5xx, after up to 3 attempts inside `governance_timeout`, or a 400/404/409/413/422. These always block, whatever the policy:
+
+- a Core refusal: HTTP 401, 402 or 403, or a body with `refusal: true`;
+- a 200 response with no valid verdict;
+- a failure to obtain or attach credentials, such as a signing key error or a workload token or bootstrap failure. The activity fails and is retried; it is never allowed;
+- any other unexpected error while sending the event. The activity fails and is retried.
+
+`governance_timeout=None` (no timeout) is accepted by the activity-event client. Outage retries are then bounded by the attempt limit only.
 
 ---
 

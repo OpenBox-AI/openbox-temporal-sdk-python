@@ -109,7 +109,9 @@ async def test_governance_client_delegates_workload_requests_to_base_v3_client()
         workload_private_key=WORKLOAD_PRIVATE_KEY,
         sdk_version=ANY,
     )
-    base_client.aevaluate.assert_awaited_once_with({"event_type": "ActivityStarted"})
+    base_client.aevaluate.assert_awaited_once_with(
+        {"event_type": "ActivityStarted"}, request_id=None
+    )
 
 
 @pytest.mark.parametrize(
