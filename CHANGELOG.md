@@ -4,11 +4,11 @@ All notable changes to OpenBox SDK for Temporal Workflows.
 
 ## [Unreleased]
 
-## [2.1.0] - 2026-10-26
+## [2.1.0] - 2026-12-30
 
 ### Changed
 
-- Raise the base SDK dependency to `openbox-sdk-python[http]>=1.5.0` for OpenRouter routing provenance on activity HTTP calls.
+- Raise the base SDK dependency to `openbox-sdk-python[http]>=1.5.0`, the base release with the Core refusal and outage retry fixes. Raise the OpenTelemetry pins to the versions it requires (`opentelemetry-api`/`opentelemetry-sdk` 1.45, instrumentation 0.66b).
 
 ## [2.0.0] - 2026-09-21
 
