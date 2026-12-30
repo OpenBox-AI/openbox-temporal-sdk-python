@@ -69,6 +69,7 @@ REFUSALS = [
 # A 200 whose body claims gzip but is plain JSON (a broken proxy/CDN): it
 # cannot be decoded. The JSON underneath says allow.
 UNDECODABLE = object()
+TRUNCATED = object()
 
 
 class ScriptedCore:
@@ -102,7 +103,8 @@ class ScriptedCore:
 
             def _respond(self, code, payload):
                 undecodable = payload is UNDECODABLE
-                if undecodable:
+                truncated = payload is TRUNCATED
+                if undecodable or truncated:
                     payload = {"verdict": "allow"}
                 data = b"" if payload is None else json.dumps(payload).encode()
                 try:
@@ -112,7 +114,9 @@ class ScriptedCore:
                         self.send_header("Content-Encoding", "gzip")
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
-                    self.wfile.write(data)
+                    self.wfile.write(data[:1] if truncated else data)
+                    if truncated:
+                        self.close_connection = True
                 except (BrokenPipeError, ConnectionResetError):
                     pass  # the client timed out and hung up
 
@@ -182,6 +186,18 @@ async def test_client_refusal_blocks_once(core_factory, status, body, refusal_re
     if refusal_reason:
         assert refusal_reason in verdict.reason
     assert len(core.evaluate_requests()) == 1
+
+
+@pytest.mark.parametrize("status", [401, 402, 403])
+async def test_interrupted_refusal_blocks_evaluation_and_poll_once(core_factory, status):
+    core, url = core_factory(always(status, TRUNCATED))
+    client = GovernanceClient(api_url=url, api_key=FAKE_API_KEY, on_api_error="fail_open")
+    verdict = await client.evaluate_event({"event_type": "ActivityStarted"})
+    assert verdict is not None and verdict.verdict is Verdict.BLOCK
+    assert f"HTTP {status}" in verdict.reason
+    decision = await client.poll_approval("wf", "run", "act")
+    assert decision is not None and decision["verdict"] == "block"
+    assert len(core.requests) == 2
 
 
 async def test_client_refusal_reason_carries_message_and_upgrade_url(core_factory):

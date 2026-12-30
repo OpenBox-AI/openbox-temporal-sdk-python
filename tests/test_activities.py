@@ -710,7 +710,8 @@ class TestSendGovernanceEvent:
             await send_governance_event(minimal_input)
 
             # Check that AsyncClient was initialized with timeout=30.0
-            mock_client_class.assert_called_once_with(timeout=30.0)
+            mock_client_class.assert_called_once()
+            assert mock_client_class.call_args.kwargs["timeout"] == 30.0
 
     # -------------------------------------------------------------------------
     # Edge case tests

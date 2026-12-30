@@ -452,9 +452,11 @@ class _ActivityInterceptor(ActivityInboundInterceptor):
             multi_agent_session_id=session_id,
             **{**held["event"], "activity_output": value},
         )
-        if verdict is None:
-            # Core unreachable under fail_open: a result still awaiting a
-            # decision is never released on an error.
+        if verdict is None or (
+            verdict.fallback_used and verdict.verdict is Verdict.ALLOW and not verdict.raw
+        ):
+            # A local fail-open fallback is not a decision on a held result.
+            # Real Core responses can also carry fallback_used, but have a body.
             from .hitl import raise_approval_pending
 
             raise_approval_pending("Failed to check approval status, retrying...")

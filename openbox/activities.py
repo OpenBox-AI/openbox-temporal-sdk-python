@@ -229,6 +229,7 @@ class GovernanceActivities:
             from .client import (
                 activity_request_id,
                 post_with_outage_retry,
+                read_refusal,
                 refusal_verdict,
                 verdict_from_response,
             )
@@ -264,7 +265,9 @@ class GovernanceActivities:
                 evaluate_url = f"{self._api_url}/api/v1/governance/evaluate"
 
             try:
-                async with httpx.AsyncClient(timeout=timeout) as client:
+                async with httpx.AsyncClient(
+                    timeout=timeout, event_hooks={"response": [read_refusal]}
+                ) as client:
                     response = await post_with_outage_retry(
                         client,
                         evaluate_url,

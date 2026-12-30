@@ -2329,6 +2329,37 @@ class TestHeldCompletionLifecycle:
         assert sent["activity_output"] == {"id": "inv-1", "ssn": "123-45-6789"}
 
     @pytest.mark.asyncio
+    async def test_held_output_waits_through_v3_fail_open_until_core_allows(
+        self, state, mock_activity_info
+    ):
+        from openbox_core.contracts.results import EvaluationResult
+        from temporalio.common import RawValue
+        from temporalio.exceptions import ApplicationError
+
+        from openbox.client import GovernanceClient
+
+        _, beats, _ = await self._complete(
+            state, mock_activity_info, GovernanceVerdictResponse(verdict=Verdict.REQUIRE_APPROVAL)
+        )
+        client = GovernanceClient(api_url="https://core.test", api_key="")
+        client._workload_client = MagicMock(aevaluate=AsyncMock(side_effect=[
+            EvaluationResult.fallback_allow("Core unavailable"),
+            EvaluationResult.from_dict({"verdict": "allow", "fallback_used": True}),
+        ]))
+        interceptor = make_interceptor(state, GovernanceConfig(hitl_enabled=True), client=client)
+        ctx, mock_activity = self._activity(mock_activity_info)
+        mock_activity_info.heartbeat_details = [beats[-1]]
+        try:
+            with pytest.raises(ApplicationError) as caught:
+                await interceptor.execute_activity(make_input([]))
+            assert caught.value.type == "ApprovalPending"
+            assert self._heartbeats(mock_activity) == []
+            assert isinstance(await interceptor.execute_activity(make_input([])), RawValue)
+        finally:
+            ctx.stop()
+        interceptor.next.execute_activity.assert_not_called()
+
+    @pytest.mark.asyncio
     async def test_require_approval_parks_the_redacted_result(
         self, state, mock_activity_info
     ):

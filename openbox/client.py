@@ -157,6 +157,39 @@ def verdict_from_response(response: Any) -> GovernanceVerdictResponse:
     return parsed
 
 
+class _InterruptedRefusal(Exception):
+    """Core already refused, but the connection failed while reading the detail."""
+
+    def __init__(self, status: int) -> None:
+        super().__init__(status)
+        self.status = status
+
+
+async def read_refusal(response: Any) -> None:
+    """HTTPX response hook, invoked after headers and before post() reads the body."""
+    from openbox_core.errors import REFUSAL_STATUS_CODES
+
+    if response.status_code in REFUSAL_STATUS_CODES:
+        try:
+            await response.aread()
+        except Exception as exc:
+            # Keep the status even if closing the broken connection also fails.
+            from contextlib import suppress
+
+            with suppress(Exception):
+                await response.aclose()
+            raise _InterruptedRefusal(response.status_code) from exc
+
+
+async def _post(http: Any, url: str, **kwargs: Any) -> Any:
+    try:
+        return await http.post(url, **kwargs)
+    except _InterruptedRefusal as exc:
+        import httpx
+
+        return httpx.Response(exc.status)
+
+
 async def post_with_outage_retry(
     http: Any,
     url: str,
@@ -195,19 +228,14 @@ async def post_with_outage_retry(
         headers[IDEMPOTENCY_HEADER] = idempotency_key
         headers[REQUEST_ID_HEADER] = request_id or idempotency_key
         try:
-            return await http.post(
-                url, content=body, headers=headers, timeout=attempt_timeout
+            return await _post(
+                http, url, content=body, headers=headers, timeout=attempt_timeout
             )
         except httpx.DecodingError as error:
             # A body that cannot be decoded (say a gzip header over bytes that
             # are not gzip, from a broken proxy) is never a verdict. Left to
             # the retry helper it reads as "unreachable" and fails open.
-            # ponytail: http.post discards the response on a decoding error,
-            # so the status is unknown and every undecodable answer becomes a
-            # malformed 2xx (BLOCK in every mode) — a 5xx or 4xx with an
-            # undecodable body blocks instead of following on_api_error. The
-            # base reads the status first (stream=True); switching to that
-            # here means rewriting every test that mocks AsyncClient.post.
+            # Refusals were already handled by read_refusal.
             return httpx.Response(
                 200, content=f"<undecodable response body: {error}>".encode()
             )
@@ -308,6 +336,12 @@ class GovernanceClient:
                 )
             except Exception as exc:
                 return self._handle_workload_error(exc)
+            # Preserve the absence of a wire response. Filling in verdict fields
+            # below would make a local fallback look like a real Core decision.
+            if result.fallback_used and result.verdict is Verdict.ALLOW and not result.raw:
+                return GovernanceVerdictResponse(
+                    verdict=result.verdict, reason=result.reason, fallback_used=True
+                )
             data = dict(result.raw)
             data.setdefault("verdict", result.verdict.value)
             data.setdefault("reason", result.reason)
@@ -351,7 +385,9 @@ class GovernanceClient:
         # retries) follows on_api_error. A signing failure or any other
         # exception propagates: the activity fails and retries, as before.
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
+            async with httpx.AsyncClient(
+                timeout=self._timeout, event_hooks={"response": [read_refusal]}
+            ) as client:
                 response = await post_with_outage_retry(
                     client,
                     f"{self._api_url}{evaluate_path}",
@@ -455,8 +491,11 @@ class GovernanceClient:
             approval_path = _APPROVAL_PATH
 
         try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(
+            async with httpx.AsyncClient(
+                timeout=self._timeout, event_hooks={"response": [read_refusal]}
+            ) as client:
+                response = await _post(
+                    client,
                     f"{self._api_url}{approval_path}",
                     content=body,
                     headers=headers,
