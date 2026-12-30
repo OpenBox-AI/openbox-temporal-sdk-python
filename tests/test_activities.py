@@ -419,7 +419,7 @@ class TestSendGovernanceEvent:
 
         mock_response = MagicMock()
         mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
+        mock_response.content = b'{"code": 500, "message": "Internal Server Error"}'
 
         with patch("openbox.activities.httpx.AsyncClient") as mock_client_class:
             mock_client = AsyncMock()
@@ -441,7 +441,7 @@ class TestSendGovernanceEvent:
 
         mock_response = MagicMock()
         mock_response.status_code = 503
-        mock_response.text = "Service Unavailable"
+        mock_response.content = b'{"code": 503, "message": "Service Unavailable"}'
 
         with patch("openbox.activities.httpx.AsyncClient") as mock_client_class:
             mock_client = AsyncMock()
@@ -710,7 +710,8 @@ class TestSendGovernanceEvent:
             await send_governance_event(minimal_input)
 
             # Check that AsyncClient was initialized with timeout=30.0
-            mock_client_class.assert_called_once_with(timeout=30.0)
+            mock_client_class.assert_called_once()
+            assert mock_client_class.call_args.kwargs["timeout"] == 30.0
 
     # -------------------------------------------------------------------------
     # Edge case tests
