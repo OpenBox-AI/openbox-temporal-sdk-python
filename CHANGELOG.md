@@ -2,7 +2,7 @@
 
 All notable changes to OpenBox SDK for Temporal Workflows.
 
-## [Unreleased]
+## [2.0.1] - 2026-12-30
 
 ### Fixed
 
